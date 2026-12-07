@@ -5,10 +5,11 @@ Zero-dependency Antigravity plugin unifying **Agy Shell** workspace UI enhanceme
 ## Features
 
 1. **48px Collapsed Sidebar Hover Rail** (`sidebarHoverRail`) — Keeps a 48px icon rail when collapsed and expands cleanly on hover.
-2. **Unified Top-Bar Tabs** (`topBarUnifiedTabs`) — Surfaces unified main-chat and side-panel tabs when the side panel is maximized.
-3. **Built-In Browser Resolution Toolbar** (`browserToolbar`) — Adds mobile/tablet/desktop presets and orientation rotation in the browser URL bar.
-4. **Skill Copilot Composer Popover** (`skillCopilot`) — Mounts a `Skill` button next to the composer model selector with workspace-scoped skills, Chinese guide cards (`skills/skill-guide/SKILL.md`), next-step AI predictions, and usage stats.
-5. **Conversation Context Meter** (`contextMeter`) — Displays live remaining context capacity next to the composer model selector, with bar/10×10 grid breakdown, prompt cache hit rates, compaction savings, and one-click `/compact` insertion.
+2. **Keep Empty Workspaces** (`keepEmptyWorkspaces`) — Keeps workspaces visible in the sidebar even after all of their conversations are archived, with quick new-chat, pinning, and delete actions.
+3. **Unified Top-Bar Tabs** (`topBarUnifiedTabs`) — Surfaces unified main-chat and side-panel tabs when the side panel is maximized.
+4. **Built-In Browser Resolution Toolbar** (`browserToolbar`) — Adds mobile/tablet/desktop presets and orientation rotation in the browser URL bar.
+5. **Skill Copilot Composer Popover** (`skillCopilot`) — Mounts a `Skill` button next to the composer model selector with workspace-scoped skills, Chinese guide cards (`skills/skill-guide/SKILL.md`), next-step AI predictions, and usage stats.
+6. **Runtime Speed Statistics** (`speedStats`) — Zero-dependency local analyzer reading Antigravity's on-disk conversation SQLite databases and transcripts to show effective output throughput (`tok/s`), TTFT, step latency (median / P90), local tool execution time, hourly/daily trends, per-model comparisons, and API error/retry diagnostics across the composer quick-glance widget, control page, and sidecar web UI.
 
 ## Installation
 
@@ -22,7 +23,7 @@ npm run launch
 - `npm test`: run full `node --test tests/*.test.mjs` suite
 - `npm run check`: syntax check sidecar and CLI entrypoints
 - `npm run sync-guides -- status`: inspect or generate Skill Copilot Chinese guide cards
-- Set `AGY_KIT_HOT_RELOAD=1` to enable two-tier frontend/backend hot-reload.
+- Two-tier frontend/backend hot-reload is enabled by default (set `AGY_KIT_HOT_RELOAD=0` to disable).
 
 ## Data Storage & Legacy Migration
 

@@ -1,8 +1,8 @@
 {
   "name": "agy-kit",
   "displayName": "Agy Kit",
-  "version": "0.1.0",
-  "description": "Antigravity 原生界面增强与 Skill 副驾驶合一套件：48px 折叠侧边栏图标轨、全屏侧边栏顶栏统一标签、内置浏览器设备分辨率切换、输入框 Skill Copilot 浮层，以及实时对话上下文余量监控。",
+  "version": "0.2.0",
+  "description": "Antigravity 原生界面增强与 Skill 副驾驶合一套件：48px 折叠侧边栏图标轨、保留无活跃对话工作区、全屏侧边栏顶栏统一标签、内置浏览器设备分辨率切换、输入框 Skill Copilot 浮层与运行速度统计。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 Agy Kit 控制面板或检查运行状态",

@@ -3,11 +3,11 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSettingsStore } from '../../lib/settings.mjs';
 import { startCdpHost } from '../../lib/cdp-host.mjs';
-import { createContextMeterBridge } from '../../lib/context-meter-bridge.mjs';
 import { createDebugLauncher } from '../../lib/debug-launcher.mjs';
 import { createDevToolsBridge } from '../../lib/devtools-bridge.mjs';
-import { createHotReloader, validateBackendEntry } from '../../lib/hot-reload.mjs';
+import { createHotReloader, isHotReloadEnabled, validateBackendEntry } from '../../lib/hot-reload.mjs';
 import { createSkillCopilotBridge } from '../../lib/skill-copilot-bridge.mjs';
+import { createSpeedStatsBridge } from '../../lib/speed-stats-bridge.mjs';
 import { createUpdater } from '../../lib/updater.mjs';
 import { startSidecarWebUi } from '../../lib/web-ui.mjs';
 
@@ -18,12 +18,36 @@ const settingsStore = createSettingsStore();
 const debugLauncher = createDebugLauncher();
 const devtoolsBridge = createDevToolsBridge();
 const skillCopilotBridge = createSkillCopilotBridge();
-const contextMeterBridge = createContextMeterBridge();
+const speedStatsBridge = createSpeedStatsBridge();
 const updater = createUpdater();
 
 const handleBridgeRequest = async (action, params = {}) => {
-  if (contextMeterBridge.handlesAction(action)) {
-    return contextMeterBridge.handleBridgeAction(action, params);
+  if (action === 'kit.state') {
+    return { ok: true, ...getState() };
+  }
+  if (action === 'kit.settings.set') {
+    const next = settingsStore.set(params);
+    await cdpHost.pushSettings(next);
+    return { ok: true, ...getState() };
+  }
+  if (action === 'kit.reinject') {
+    await cdpHost.reinjectAll();
+    return { ok: true, ...getState() };
+  }
+  if (action === 'kit.relaunch') {
+    const result = await debugLauncher.relaunchWithDebugPort();
+    return { ok: Boolean(result?.ok), result, ...getState() };
+  }
+  if (action === 'kit.update.check') {
+    const update = await updater.check();
+    return { ok: true, ...getState(), update };
+  }
+  if (action === 'kit.update.apply') {
+    const update = await updater.apply();
+    return { ok: Boolean(update?.ok !== false), ...getState(), update };
+  }
+  if (speedStatsBridge.handlesAction(action)) {
+    return speedStatsBridge.handleBridgeAction(action, params);
   }
   if (skillCopilotBridge.handlesAction(action)) {
     return skillCopilotBridge.handleBridgeAction(action, params);
@@ -64,11 +88,9 @@ const closeWebUi = await startSidecarWebUi({
     await cdpHost.reinjectAll();
   },
   onRelaunch: async () => debugLauncher.relaunchWithDebugPort(),
-  onContextInspect: ({ conversationId, workspaceUris, force }) =>
-    contextMeterBridge.inspectContext({
-      conversationId,
-      workspaceUris,
-      force,
+  onSpeedStats: params =>
+    speedStatsBridge.getStats({
+      ...params,
       fallbackLatest: true
     }),
   onUpdateCheck: () => updater.check(),
@@ -100,7 +122,7 @@ async function shutdown(exitCode = 0, { keepInjected = false } = {}) {
   process.exit(exitCode);
 }
 
-if (process.env.AGY_KIT_HOT_RELOAD === '1') {
+if (isHotReloadEnabled(process.env)) {
   const entryFile = fileURLToPath(import.meta.url);
   const sidecarDir = dirname(entryFile);
   const libDir = fileURLToPath(new URL('../../lib', import.meta.url));

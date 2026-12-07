@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
 import { startCdpHost } from '../lib/cdp-host.mjs';
-import { classifyChangedFile, createHotReloader, validateBackendEntry } from '../lib/hot-reload.mjs';
+import { classifyChangedFile, createHotReloader, isHotReloadEnabled, validateBackendEntry } from '../lib/hot-reload.mjs';
 
 function wait(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -148,13 +148,27 @@ async function startMockCdpServer() {
   };
 }
 
+test('isHotReloadEnabled defaults to true and respects explicit opt-out values', () => {
+  assert.equal(isHotReloadEnabled({}), true);
+  assert.equal(isHotReloadEnabled({ AGY_KIT_HOT_RELOAD: '' }), true);
+  assert.equal(isHotReloadEnabled({ AGY_KIT_HOT_RELOAD: '1' }), true);
+  assert.equal(isHotReloadEnabled({ AGY_KIT_HOT_RELOAD: 'true' }), true);
+  assert.equal(isHotReloadEnabled({ AGY_KIT_HOT_RELOAD: '0' }), false);
+  assert.equal(isHotReloadEnabled({ AGY_KIT_HOT_RELOAD: 'false' }), false);
+  assert.equal(isHotReloadEnabled({ AGY_KIT_HOT_RELOAD: 'OFF' }), false);
+  assert.equal(isHotReloadEnabled({ AGY_KIT_HOT_RELOAD: ' 0 ' }), false);
+});
+
 test('classifyChangedFile distinguishes client bundle, backend, and ignored files', () => {
   assert.equal(classifyChangedFile('native-sidebar-rail.mjs', 'lib'), 'client');
+  assert.equal(classifyChangedFile('native-empty-workspaces.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('native-topbar-tabs.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('native-browser-toolbar.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('native-composer-widget.mjs', 'lib'), 'client');
-  assert.equal(classifyChangedFile('native-context-meter.mjs', 'lib'), 'client');
+  assert.equal(classifyChangedFile('native-speed-widget.mjs', 'lib'), 'client');
+  assert.equal(classifyChangedFile('native-control-page.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('client-runtime.js', 'lib'), 'client');
+  assert.equal(classifyChangedFile('ui-tokens.mjs', 'lib'), 'backend');
   assert.equal(classifyChangedFile('subdir/native-browser-toolbar.mjs', 'lib'), 'client');
 
   assert.equal(classifyChangedFile('cdp-host.mjs', 'lib'), 'backend');

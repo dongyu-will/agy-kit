@@ -1,6 +1,6 @@
 {
   "name": "agy-kit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency Antigravity plugin unifying Agy Shell UI enhancements and Skill Copilot composer widget.",
   "private": true,
   "type": "module",

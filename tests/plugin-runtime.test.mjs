@@ -39,10 +39,11 @@ test('settings store persists, sanitizes, and notifies subscribers', () => {
     assert.deepEqual(updated, {
       enabled: true,
       sidebarHoverRail: false,
+      keepEmptyWorkspaces: true,
       topBarUnifiedTabs: true,
       browserToolbar: true,
       skillCopilot: true,
-      contextMeter: true
+      speedStats: true
     });
     assert.equal(events.length, 1);
     assert.deepEqual(events[0], updated);
@@ -189,7 +190,7 @@ test('client-runtime boots in isolated global, updates options, and disposes cle
   const doc = createMinimalFakeDom();
   const { source, bundleHash } = buildInjectedSource({
     version: '0.1.0',
-    settingsObj: { enabled: true, sidebarHoverRail: true, topBarUnifiedTabs: true, browserToolbar: true, skillCopilot: true, contextMeter: true }
+    settingsObj: { enabled: true, sidebarHoverRail: true, keepEmptyWorkspaces: true, topBarUnifiedTabs: true, browserToolbar: true, skillCopilot: true, speedStats: true }
   });
 
   const intervals = new Set();
@@ -230,29 +231,34 @@ test('client-runtime boots in isolated global, updates options, and disposes cle
     assert.equal(st.healthy, true);
     assert.deepEqual({ ...st.featureStates }, {
       sidebarHoverRail: 'native',
+      keepEmptyWorkspaces: 'idle',
       topBarUnifiedTabs: 'idle',
       browserToolbar: 'idle',
       skillCopilot: 'idle',
-      contextMeter: 'idle'
+      speedStats: 'idle',
+      controlPage: 'idle'
     });
     assert.deepEqual({ ...sandbox.__agyKit.getOptions() }, {
       enabled: true,
       sidebarHoverRail: true,
+      keepEmptyWorkspaces: true,
       topBarUnifiedTabs: true,
       browserToolbar: true,
       skillCopilot: true,
-      contextMeter: true
+      speedStats: true
     });
 
-    const updated = sandbox.__agyKit.setOptions({ sidebarHoverRail: false, browserToolbar: false, skillCopilot: false, contextMeter: false });
+    const updated = sandbox.__agyKit.setOptions({ sidebarHoverRail: false, keepEmptyWorkspaces: false, browserToolbar: false, skillCopilot: false, speedStats: false });
     assert.equal(updated.sidebarHoverRail, false);
+    assert.equal(updated.keepEmptyWorkspaces, false);
     assert.equal(updated.browserToolbar, false);
     assert.equal(updated.skillCopilot, false);
-    assert.equal(updated.contextMeter, false);
+    assert.equal(updated.speedStats, false);
     assert.equal(sandbox.__agyKit.getOptions().sidebarHoverRail, false);
+    assert.equal(sandbox.__agyKit.getOptions().keepEmptyWorkspaces, false);
     assert.equal(sandbox.__agyKit.getOptions().browserToolbar, false);
     assert.equal(sandbox.__agyKit.getOptions().skillCopilot, false);
-    assert.equal(sandbox.__agyKit.getOptions().contextMeter, false);
+    assert.equal(sandbox.__agyKit.getOptions().speedStats, false);
 
     sandbox.__agyKit.dispose();
     assert.equal(sandbox.__agyKit, undefined);
@@ -308,24 +314,34 @@ test('web-ui enforces token auth, handles settings, reinject, relaunch, and erro
         relaunched++;
         return { ok: true, reason: 'scheduled', message: 'scheduled' };
       },
-      onContextInspect: async ({ conversationId, workspaceUris, force }) => ({
+      onSpeedStats: async ({ range, scope, conversationId, force }) => ({
         ok: true,
-        found: true,
-        conversationId: conversationId || 'latest-conv',
-        workspaceUris,
+        range,
+        scope,
+        conversationId,
         force,
-        model: { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
-        contextLimit: 512000,
-        usedTokens: 51200,
-        freeTokens: 460800,
-        usedPercent: 10,
-        freePercent: 90,
-        level: 'normal',
-        categories: { messages: 51200, freeSpace: 460800 },
-        cache: { cacheHitRatio: 80, sessionCacheHitRatio: 75 },
-        compaction: { count: 0, totalSavedTokens: 0 },
-        deferred: { total: 0 },
-        details: { heavyToolCalls: [] }
+        summary: {
+          llmCount: 4,
+          toolCount: 2,
+          errorCount: 0,
+          conversationCount: 1,
+          medianLatencyMs: 9500,
+          p90LatencyMs: 14000,
+          maxLatencyMs: 14000,
+          medianTtftMs: 4200,
+          p90TtftMs: 5500,
+          effectiveTps: 55.2,
+          streamTps: 120.5,
+          medianToolMs: 800,
+          cacheHitRatio: 90,
+          status: 'fast',
+          statusLabel: '流畅',
+          diagnosis: '有效速度 55.2 tok/s，单步中位 9.5s'
+        },
+        buckets: [],
+        models: [],
+        recentErrors: [],
+        slowestSteps: []
       }),
       onUpdateCheck: async () => ({
         ok: true,
@@ -345,12 +361,20 @@ test('web-ui enforces token auth, handles settings, reinject, relaunch, and erro
     const htmlRes = await fetch(`${close.origin}/`);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
+    assert.match(html, /--agy-accent/);
+    assert.match(html, /var\(--foreground,/);
+    assert.match(html, /var\(--card-foreground,/);
+    assert.match(html, /var\(--font-sans,/);
+    assert.match(html, /var\(--font-mono,/);
     assert.match(html, /Agy Kit/);
+    assert.match(html, /保留无活跃对话工作区/);
     assert.match(html, /内置浏览器顶栏设备分辨率切换/);
     assert.match(html, /输入框 Skill Copilot 浮层/);
-    assert.match(html, /输入框对话上下文余量/);
-    assert.match(html, /当前对话上下文余量/);
-    assert.match(html, /id="context-card"/);
+    assert.doesNotMatch(html, /id="context-card"/);
+    assert.doesNotMatch(html, /opt-context-meter/);
+    assert.match(html, /输入框运行速度统计/);
+    assert.match(html, /运行速度统计/);
+    assert.match(html, /id="speed-card"/);
     assert.match(html, /btn-check-update/);
     assert.match(html, /btn-apply-update/);
     assert.doesNotMatch(html, /data-main-tab/);
@@ -380,19 +404,25 @@ test('web-ui enforces token auth, handles settings, reinject, relaunch, and erro
     assert.equal(statusJson.settings.enabled, true);
     assert.equal(statusJson.launch.canRelaunch, true);
 
-    const unauthCtx = await fetch(`${close.origin}/api/context`);
-    assert.equal(unauthCtx.status, 401);
+    const removedCtxRes = await fetch(`${close.origin}/api/context`, {
+      headers: { 'x-sidecar-token': 'secret-token' }
+    });
+    assert.equal(removedCtxRes.status, 404);
 
-    const ctxRes = await fetch(
-      `${close.origin}/api/context?conversationId=conv-xyz&workspaces=${encodeURIComponent('file:///tmp/ws1|file:///tmp/ws2')}&force=1`,
+    const unauthSpeed = await fetch(`${close.origin}/api/speed`);
+    assert.equal(unauthSpeed.status, 401);
+
+    const speedRes = await fetch(
+      `${close.origin}/api/speed?range=7d&scope=current&conversationId=conv-xyz&force=1`,
       { headers: { 'x-sidecar-token': 'secret-token' } }
     );
-    assert.equal(ctxRes.status, 200);
-    const ctxJson = await ctxRes.json();
-    assert.equal(ctxJson.ok, true);
-    assert.equal(ctxJson.conversationId, 'conv-xyz');
-    assert.deepEqual(ctxJson.workspaceUris, ['file:///tmp/ws1', 'file:///tmp/ws2']);
-    assert.equal(ctxJson.force, true);
+    assert.equal(speedRes.status, 200);
+    const speedJson = await speedRes.json();
+    assert.equal(speedJson.ok, true);
+    assert.equal(speedJson.range, '7d');
+    assert.equal(speedJson.scope, 'current');
+    assert.equal(speedJson.conversationId, 'conv-xyz');
+    assert.equal(speedJson.force, true);
 
     const invalidJsonRes = await fetch(`${close.origin}/api/settings`, {
       method: 'POST',
@@ -411,20 +441,20 @@ test('web-ui enforces token auth, handles settings, reinject, relaunch, and erro
     const goodPatch = await fetch(`${close.origin}/api/settings`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-sidecar-token': 'secret-token' },
-      body: JSON.stringify({ sidebarHoverRail: false, skillCopilot: false, contextMeter: false })
+      body: JSON.stringify({ sidebarHoverRail: false, skillCopilot: false })
     });
     assert.equal(goodPatch.status, 200);
     const patchJson = await goodPatch.json();
     assert.equal(patchJson.settings.sidebarHoverRail, false);
     assert.equal(patchJson.settings.skillCopilot, false);
-    assert.equal(patchJson.settings.contextMeter, false);
     assert.deepEqual(pushed, {
       enabled: true,
       sidebarHoverRail: false,
+      keepEmptyWorkspaces: true,
       topBarUnifiedTabs: true,
       browserToolbar: true,
       skillCopilot: false,
-      contextMeter: false
+      speedStats: true
     });
 
     const reinjectRes = await fetch(`${close.origin}/api/reinject`, {
@@ -484,8 +514,8 @@ test('web-ui enforces token auth, handles settings, reinject, relaunch, and erro
     assert.equal(noUpdateCheckRes.status, 501);
     const noUpdateApplyRes = await fetch(`${closeNoRelaunch.origin}/api/update/apply`, { method: 'POST', body: '{}' });
     assert.equal(noUpdateApplyRes.status, 501);
-    const noContextRes = await fetch(`${closeNoRelaunch.origin}/api/context`);
-    assert.equal(noContextRes.status, 501);
+    const noSpeedRes = await fetch(`${closeNoRelaunch.origin}/api/speed`);
+    assert.equal(noSpeedRes.status, 501);
   } finally {
     if (close) await close();
     if (closeNoRelaunch) await closeNoRelaunch();
@@ -528,7 +558,7 @@ test('client-runtime skips redundant sync on idle routeTimer ticks when conversa
   const doc = createMinimalFakeDom();
   const { source } = buildInjectedSource({
     version: '0.1.0',
-    settingsObj: { enabled: true, sidebarHoverRail: true, topBarUnifiedTabs: true, browserToolbar: true, skillCopilot: true, contextMeter: true }
+    settingsObj: { enabled: true, sidebarHoverRail: true, keepEmptyWorkspaces: true, topBarUnifiedTabs: true, browserToolbar: true, skillCopilot: true, speedStats: true }
   });
   let queryCalls = 0;
   const origQuerySelector = doc.querySelector;
