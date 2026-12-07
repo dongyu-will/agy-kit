@@ -270,7 +270,7 @@ test('startCdpHost validates native-composer-widget.mjs on reinject and preserve
   const libDir = join(dir, 'lib');
   mkdirSync(libDir, { recursive: true });
   const srcLibDir = new URL('../lib/', import.meta.url).pathname;
-  for (const f of ['native-sidebar-rail.mjs', 'native-topbar-tabs.mjs', 'native-browser-toolbar.mjs', 'client-runtime.js']) {
+  for (const f of ['native-sidebar-rail.mjs', 'native-topbar-tabs.mjs', 'native-browser-toolbar.mjs', 'native-context-meter.mjs', 'client-runtime.js']) {
     copyFileSync(join(srcLibDir, f), join(libDir, f));
   }
   const widgetPath = join(libDir, 'native-composer-widget.mjs');

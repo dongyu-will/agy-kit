@@ -8,6 +8,7 @@ Zero-dependency Antigravity plugin unifying **Agy Shell** workspace UI enhanceme
 2. **Unified Top-Bar Tabs** (`topBarUnifiedTabs`) — Surfaces unified main-chat and side-panel tabs when the side panel is maximized.
 3. **Built-In Browser Resolution Toolbar** (`browserToolbar`) — Adds mobile/tablet/desktop presets and orientation rotation in the browser URL bar.
 4. **Skill Copilot Composer Popover** (`skillCopilot`) — Mounts a `Skill` button next to the composer model selector with workspace-scoped skills, Chinese guide cards (`skills/skill-guide/SKILL.md`), next-step AI predictions, and usage stats.
+5. **Conversation Context Meter** (`contextMeter`) — Displays live remaining context capacity next to the composer model selector, with bar/10×10 grid breakdown, prompt cache hit rates, compaction savings, and one-click `/compact` insertion.
 
 ## Installation
 

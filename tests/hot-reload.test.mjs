@@ -153,6 +153,7 @@ test('classifyChangedFile distinguishes client bundle, backend, and ignored file
   assert.equal(classifyChangedFile('native-topbar-tabs.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('native-browser-toolbar.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('native-composer-widget.mjs', 'lib'), 'client');
+  assert.equal(classifyChangedFile('native-context-meter.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('client-runtime.js', 'lib'), 'client');
   assert.equal(classifyChangedFile('subdir/native-browser-toolbar.mjs', 'lib'), 'client');
 

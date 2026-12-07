@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSettingsStore } from '../../lib/settings.mjs';
 import { startCdpHost } from '../../lib/cdp-host.mjs';
+import { createContextMeterBridge } from '../../lib/context-meter-bridge.mjs';
 import { createDebugLauncher } from '../../lib/debug-launcher.mjs';
 import { createDevToolsBridge } from '../../lib/devtools-bridge.mjs';
 import { createHotReloader, validateBackendEntry } from '../../lib/hot-reload.mjs';
@@ -17,9 +18,13 @@ const settingsStore = createSettingsStore();
 const debugLauncher = createDebugLauncher();
 const devtoolsBridge = createDevToolsBridge();
 const skillCopilotBridge = createSkillCopilotBridge();
+const contextMeterBridge = createContextMeterBridge();
 const updater = createUpdater();
 
 const handleBridgeRequest = async (action, params = {}) => {
+  if (contextMeterBridge.handlesAction(action)) {
+    return contextMeterBridge.handleBridgeAction(action, params);
+  }
   if (skillCopilotBridge.handlesAction(action)) {
     return skillCopilotBridge.handleBridgeAction(action, params);
   }
@@ -59,6 +64,13 @@ const closeWebUi = await startSidecarWebUi({
     await cdpHost.reinjectAll();
   },
   onRelaunch: async () => debugLauncher.relaunchWithDebugPort(),
+  onContextInspect: ({ conversationId, workspaceUris, force }) =>
+    contextMeterBridge.inspectContext({
+      conversationId,
+      workspaceUris,
+      force,
+      fallbackLatest: true
+    }),
   onUpdateCheck: () => updater.check(),
   onUpdateApply: () => updater.apply()
 }).catch(err => {

@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { devToolsPortFile, startCdpHost } from '../lib/cdp-host.mjs';
 import {
+  buildCleanGuiEnv,
+  buildMacRelaunchPlist,
   createDebugLauncher,
   getManualLaunchCommand,
   isRemoteSshEnvironment
@@ -66,7 +68,46 @@ test('isRemoteSshEnvironment and getManualLaunchCommand work across environments
   );
 });
 
-test('createDebugLauncher guards SSH, spawns detached relaunch, and enforces cooldown', () => {
+test('buildCleanGuiEnv strips sidecar and Electron node override vars while keeping normal env', () => {
+  const cleaned = buildCleanGuiEnv({
+    PATH: '/usr/bin:/bin',
+    HOME: '/Users/alice',
+    ELECTRON_RUN_AS_NODE: '1',
+    NODE_OPTIONS: '--max-old-space-size=512',
+    NODE_USE_ENV_PROXY: '0',
+    ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:5000',
+    ANTIGRAVITY_CSRF_TOKEN: 'secret',
+    ANTIGRAVITY_AGENTAPI_EXE: '/bin/ls',
+    ANTIGRAVITY_SIDECAR_WEB_PORT: '1234',
+    ANTIGRAVITY_SIDECAR_UI_TOKEN: 'tok'
+  });
+  assert.deepEqual(cleaned, {
+    PATH: '/usr/bin:/bin',
+    HOME: '/Users/alice'
+  });
+});
+
+test('buildMacRelaunchPlist generates escaped LaunchAgent XML', () => {
+  const xml = buildMacRelaunchPlist({
+    label: 'com.agy-kit.relaunch.test',
+    script: 'echo "hi" && [ 1 -lt 2 ]',
+    appPath: "/Applications/Bob's Antigravity.app",
+    userDataDir: '/Users/alice/Library/Application Support/Antigravity',
+    plistPath: '/tmp/test.plist',
+    serviceTarget: 'gui/501/com.agy-kit.relaunch.test',
+    logPath: '/Users/alice/.gemini/antigravity/plugin_data/agy-kit/relaunch.log'
+  });
+  assert.match(xml, /<key>Label<\/key>\s*<string>com\.agy-kit\.relaunch\.test<\/string>/);
+  assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/);
+  assert.match(xml, /<key>KeepAlive<\/key>\s*<false\/>/);
+  assert.match(xml, /<key>AbandonProcessGroup<\/key>\s*<true\/>/);
+  assert.match(xml, /<key>StandardOutPath<\/key>\s*<string>\/Users\/alice\/\.gemini\/antigravity\/plugin_data\/agy-kit\/relaunch\.log<\/string>/);
+  assert.match(xml, /<key>StandardErrorPath<\/key>\s*<string>\/Users\/alice\/\.gemini\/antigravity\/plugin_data\/agy-kit\/relaunch\.log<\/string>/);
+  assert.match(xml, /echo &quot;hi&quot; &amp;&amp; \[ 1 -lt 2 \]/);
+  assert.match(xml, /Bob&apos;s Antigravity\.app/);
+});
+
+test('createDebugLauncher guards SSH, uses launchctl bootstrap on macOS with fallback, and enforces cooldown', () => {
   const sshLauncher = createDebugLauncher({
     platform: 'darwin',
     env: { SSH_CLIENT: '10.0.0.1 50000 22' }
@@ -74,19 +115,37 @@ test('createDebugLauncher guards SSH, spawns detached relaunch, and enforces coo
   assert.equal(sshLauncher.getLaunchInfo().canRelaunch, false);
   assert.equal(sshLauncher.relaunchWithDebugPort().reason, 'remote-ssh');
 
+  const syncCalls = [];
+  const written = new Map();
+  const removed = [];
+  const createdDirs = [];
   const spawned = [];
-  let unrefCount = 0;
   const launcher = createDebugLauncher({
     platform: 'darwin',
     env: {},
     home: '/Users/alice',
     exists: p => p === '/Applications/Antigravity.app',
+    tempDir: '/tmp',
+    uid: 501,
+    now: () => 1700000000000,
     cooldownMs: 15000,
+    mkdirImpl(dir, opts) {
+      createdDirs.push({ dir, opts });
+    },
+    writeFileImpl(path, content, opts) {
+      written.set(path, { content, opts });
+    },
+    rmImpl(path, opts) {
+      removed.push({ path, opts });
+      written.delete(path);
+    },
+    spawnSyncImpl(cmd, args, opts) {
+      syncCalls.push({ cmd, args, opts });
+      return { status: 0 };
+    },
     spawnImpl(cmd, args, opts) {
       spawned.push({ cmd, args, opts });
-      return {
-        unref() { unrefCount++; }
-      };
+      return { unref() {} };
     }
   });
 
@@ -94,16 +153,67 @@ test('createDebugLauncher guards SSH, spawns detached relaunch, and enforces coo
   const first = launcher.relaunchWithDebugPort();
   assert.equal(first.ok, true);
   assert.equal(first.reason, 'scheduled');
-  assert.equal(spawned.length, 1);
-  assert.equal(spawned[0].cmd, '/bin/sh');
-  assert.deepEqual(spawned[0].opts, { detached: true, stdio: 'ignore' });
-  assert.equal(unrefCount, 1);
+  assert.equal(spawned.length, 0);
+  assert.equal(createdDirs.length, 1);
+  assert.equal(createdDirs[0].dir, '/Users/alice/.gemini/antigravity/plugin_data/agy-kit');
+  assert.equal(syncCalls.length, 1);
+  assert.equal(syncCalls[0].cmd, 'launchctl');
+  assert.equal(syncCalls[0].args[0], 'bootstrap');
+  assert.equal(syncCalls[0].args[1], 'gui/501');
+  const plistPath = syncCalls[0].args[2];
+  assert.match(plistPath, /^\/tmp\/com\.agy-kit\.relaunch\.\d+\.1700000000000\.plist$/);
+  const plistEntry = written.get(plistPath);
+  assert.ok(plistEntry);
+  assert.match(plistEntry.content, /<key>AbandonProcessGroup<\/key>\s*<true\/>/);
+  assert.match(plistEntry.content, /trap &apos;&apos; HUP TERM/);
+  assert.match(plistEntry.content, /bundle_pids/);
+  assert.match(plistEntry.content, /bundle_alive/);
+  assert.match(plistEntry.content, /DevToolsActivePort/);
+  assert.match(plistEntry.content, /if \/usr\/bin\/open -a &quot;\$APP_PATH&quot; --args --remote-debugging-port=0; then/);
+  assert.doesNotMatch(plistEntry.content, /open -n -a .* \|\| .* &amp;/);
+  assert.match(plistEntry.content, /env -u ELECTRON_RUN_AS_NODE/);
+  assert.match(plistEntry.content, /launchctl bootout/);
+  assert.equal(removed.length, 0);
   assert.equal(launcher.isRelaunchInProgress(), true);
 
   const second = launcher.relaunchWithDebugPort();
   assert.equal(second.ok, false);
   assert.equal(second.reason, 'cooldown');
-  assert.equal(spawned.length, 1);
+  assert.equal(syncCalls.length, 1);
+
+  // Fallback path when launchctl bootstrap returns non-zero
+  const fallbackSpawned = [];
+  const fallbackRemoved = [];
+  let fallbackUnref = 0;
+  const fallbackLauncher = createDebugLauncher({
+    platform: 'darwin',
+    env: { PATH: '/usr/bin', ELECTRON_RUN_AS_NODE: '1', ANTIGRAVITY_SIDECAR_UI_TOKEN: 'tok' },
+    home: '/Users/alice',
+    exists: p => p === '/Applications/Antigravity.app',
+    tempDir: '/tmp',
+    uid: 501,
+    now: () => 1700000000123,
+    mkdirImpl() {},
+    writeFileImpl() {},
+    rmImpl(path, opts) { fallbackRemoved.push({ path, opts }); },
+    spawnSyncImpl() { return { status: 1 }; },
+    spawnImpl(cmd, args, opts) {
+      fallbackSpawned.push({ cmd, args, opts });
+      return { unref() { fallbackUnref++; } };
+    }
+  });
+  const fbRes = fallbackLauncher.relaunchWithDebugPort();
+  assert.equal(fbRes.ok, true);
+  assert.equal(fbRes.reason, 'scheduled');
+  assert.equal(fallbackRemoved.length, 1);
+  assert.equal(fallbackSpawned.length, 1);
+  assert.equal(fallbackSpawned[0].cmd, '/bin/sh');
+  assert.equal(fallbackSpawned[0].args[3], '/Applications/Antigravity.app');
+  assert.equal(fallbackSpawned[0].args[4], '/Users/alice/Library/Application Support/Antigravity');
+  assert.equal(fallbackSpawned[0].opts.detached, true);
+  assert.equal(fallbackSpawned[0].opts.stdio, 'ignore');
+  assert.deepEqual(fallbackSpawned[0].opts.env, { PATH: '/usr/bin' });
+  assert.equal(fallbackUnref, 1);
 });
 
 test('startCdpHost reports port-missing and port-stale connection states and preserves lastError', async () => {
@@ -140,4 +250,11 @@ test('startCdpHost reports port-missing and port-stale connection states and pre
     if (hostStale) await hostStale.stop();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('scripts/launch-antigravity.sh Darwin block uses ps+awk instead of pgrep -x Antigravity', () => {
+  const src = readFileSync(new URL('../scripts/launch-antigravity.sh', import.meta.url), 'utf8');
+  const darwinBlock = src.slice(src.indexOf('if [ "$OS_NAME" = "Darwin" ]'), src.indexOf('if ! command -v antigravity'));
+  assert.doesNotMatch(darwinBlock, /pgrep -x Antigravity/);
+  assert.match(darwinBlock, /\/bin\/ps -axo pid=,args=/);
 });
