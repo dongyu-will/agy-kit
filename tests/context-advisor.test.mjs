@@ -311,7 +311,7 @@ test('buildHandoffDraftPrompt & parseHandoffDraftResponse support JSON and plain
   assert.match(parsedText.prompt, /继续完善上下文评估器的前端提示卡片/);
 });
 
-test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup, draftHandoff, and createHandoff', async () => {
+test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup, and draftHandoff', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-ctx-advisor-'));
   try {
     const convId = 'conv-ctx-1';
@@ -320,10 +320,9 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     writeFileSync(join(logsDir, 'transcript.jsonl'), makeTranscriptLines(3), 'utf8');
 
     let invokeCalls = 0;
+    const invokeCallsMeta = [];
     let resolvePending = null;
-    const createdPayloads = [];
-    const fetchImpl = async (url, init) => {
-      const body = JSON.parse(init?.body || '{}');
+    const fetchImpl = async url => {
       if (url.endsWith('/GetConversation')) {
         return {
           ok: true,
@@ -335,15 +334,6 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
           }
         };
       }
-      if (url.endsWith('/CreateConversation')) {
-        createdPayloads.push(body);
-        return {
-          ok: true,
-          async json() {
-            return { conversation: { id: 'conv-new-handoff-1' } };
-          }
-        };
-      }
       throw new Error(`Unexpected URL: ${url}`);
     };
 
@@ -351,8 +341,9 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
       getSettings() {
         return { autoContextAdvice: true };
       },
-      async invokeModel(promptText) {
+      async invokeModel(promptText, opts = {}) {
         invokeCalls += 1;
+        invokeCallsMeta.push(opts);
         if (promptText.includes('跨会话任务交接编辑')) {
           return {
             rawResponse: JSON.stringify({
@@ -360,7 +351,7 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
               prompt: '**当前目标**\n补齐前端预览并跑全量测试。'
             }),
             channel: 'antigravity',
-            model: 'flash_lite'
+            model: 'flash'
           };
         }
         return new Promise(resolve => {
@@ -438,71 +429,25 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     const cacheStore = createContextAdviceCacheStore(join(root, 'data'));
     assert.equal(cacheStore.get(convId)?.action, 'handoff');
 
-    // 4. draftHandoff preserves projectId and returns parsed draft
+    // 4. draftHandoff works without GetConversation and returns parsed draft
     const draft = await advisor.draftHandoff({
       conversationId: convId,
       workspaces: [{ name: 'agy-kit', path: '/tmp/ws' }]
     });
     assert.equal(invokeCalls, 2);
-    assert.equal(draft.projectId, 'proj-ctx-9');
-    assert.equal(draft.title, '继续完成前端交接 UI');
-    assert.match(draft.prompt, /补齐前端预览/);
-
-    // 5. createHandoff rejects when expectedProjectId cannot be verified
-    await assert.rejects(
-      () => advisor.createHandoff({
-        sourceConversationId: convId,
-        title: draft.title,
-        prompt: draft.prompt,
-        expectedProjectId: 'proj-different'
-      }),
-      /无法确认原会话所属项目工作区/
-    );
-
-    // 6. createHandoff calls CreateConversation with projectId and returns new URL
-    const created = await advisor.createHandoff({
+    assert.equal(invokeCallsMeta[0].task, 'default');
+    assert.equal(invokeCallsMeta[1].task, 'handoff');
+    assert.equal(invokeCallsMeta[1].timeoutMs, 60000);
+    assert.deepEqual(draft, {
       sourceConversationId: convId,
-      title: draft.title,
-      prompt: draft.prompt,
-      model: 'pro',
-      expectedProjectId: draft.projectId
+      transcriptSignature: draft.transcriptSignature,
+      title: '继续完成前端交接 UI',
+      prompt: '**当前目标**\n补齐前端预览并跑全量测试。',
+      channel: 'antigravity',
+      model: 'flash'
     });
-    assert.equal(created.conversationId, 'conv-new-handoff-1');
-    assert.equal(created.url, '/c/conv-new-handoff-1');
-    assert.equal(created.projectId, 'proj-ctx-9');
-    assert.equal(createdPayloads.length, 1);
-    assert.equal(createdPayloads[0].projectId, 'proj-ctx-9');
-    assert.equal(createdPayloads[0].model, 'pro');
-    assert.deepEqual(createdPayloads[0].tags, ['agy-handoff']);
-
-    // 7. Rejects explicit empty expectedProjectId when conversation actually belongs to a project
-    await assert.rejects(
-      () => advisor.createHandoff({
-        sourceConversationId: convId,
-        title: draft.title,
-        prompt: draft.prompt,
-        expectedProjectId: ''
-      }),
-      /无法确认原会话所属项目工作区/
-    );
-
-    // 8. Fails closed when GetConversation lookup fails during createHandoff
-    const failAdvisor = createContextAdvisor({
-      predictor: fakePredictor,
-      speedStatsStore: fakeSpeedStats,
-      dataDir: join(root, 'data-fail'),
-      appDataDir: root,
-      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:19999', ANTIGRAVITY_CSRF_TOKEN: 'csrf-tok' },
-      fetchImpl: async () => { throw new Error('network down'); }
-    });
-    await assert.rejects(
-      () => failAdvisor.createHandoff({
-        sourceConversationId: convId,
-        title: draft.title,
-        prompt: draft.prompt
-      }),
-      /无法确认原会话所属项目工作区/
-    );
+    assert.equal('projectId' in draft, false);
+    assert.equal('createHandoff' in advisor, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

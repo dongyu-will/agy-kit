@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildInjectedSource, devToolsPortFile, isHubTarget, startCdpHost } from '../lib/cdp-host.mjs';
-import { extractConversationIdFromPath, insertTextIntoComposer } from '../lib/native-composer-widget.mjs';
+import { extractConversationIdFromPath, insertPromptIntoComposer, insertTextIntoComposer } from '../lib/native-composer-widget.mjs';
 import { resolveProjectWorkspaceDirs } from '../lib/scanner.mjs';
 
 function encodeWsTextFrame(text) {
@@ -150,7 +150,8 @@ test('devToolsPortFile, isHubTarget, and buildInjectedSource behave deterministi
   assert.doesNotMatch(built.source, /查看原文/);
   assert.doesNotMatch(built.source, /skills\.raw/);
   assert.doesNotMatch(built.source, /\.slice\(0,\s*60\)/);
-  assert.match(built.source, /关闭 Skill 面板/);
+  assert.doesNotMatch(built.source, /关闭 Skill 面板/);
+  assert.match(built.source, /预测下一步/);
   assert.match(built.source, /readyForAutoPredict/);
 });
 
@@ -395,230 +396,79 @@ test('startCdpHost validates native-composer-widget.mjs on reinject and preserve
   }
 });
 
-test('createComposerSkillWidget handles rapid usage filter switches, conversation switches, and hot-state restore without races', async () => {
+test('createComposerSkillWidget renders headerless native popover and delegates error settings button to onOpenControlPage', async () => {
   const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
-  const saved = {
-    document: globalThis.document,
-    window: globalThis.window,
-    location: globalThis.location,
-    getComputedStyle: globalThis.getComputedStyle,
-    MutationObserver: globalThis.MutationObserver,
-    setInterval: globalThis.setInterval,
-    hotState: globalThis.__agySkillGuideHotState
-  };
-
-  class MockEl {
-    constructor(tag) {
-      this.tagName = tag.toUpperCase();
-      this.children = [];
-      this.parentElement = null;
-      this.attrs = new Map();
-      this.listeners = new Map();
-      this.style = {};
-      this._className = '';
-      this._text = '';
-      this.disabled = false;
-      this.value = '';
-      this.checked = false;
-      this.classList = {
-        toggle: (c, f) => {
-          const set = new Set(this._className.split(/\s+/).filter(Boolean));
-          const on = f === undefined ? !set.has(c) : Boolean(f);
-          if (on) set.add(c); else set.delete(c);
-          this._className = [...set].join(' ');
-        },
-        contains: c => this._className.split(/\s+/).includes(c),
-        add: c => this.classList.toggle(c, true),
-        remove: c => this.classList.toggle(c, false)
-      };
-    }
-    get className() { return this._className; }
-    set className(v) { this._className = String(v); }
-    get id() { return this.attrs.get('id') || ''; }
-    set id(v) { this.attrs.set('id', String(v)); }
-    get textContent() { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; }
-    set textContent(v) { this.children = []; this._text = String(v ?? ''); }
-    get isConnected() { return true; }
-    get nextSibling() {
-      const i = this.parentElement?.children.indexOf(this) ?? -1;
-      return i >= 0 ? this.parentElement.children[i + 1] || null : null;
-    }
-    setAttribute(k, v) { this.attrs.set(k, String(v)); }
-    getAttribute(k) { return this.attrs.get(k) ?? null; }
-    appendChild(c) { c.parentElement = this; this.children.push(c); return c; }
-    insertBefore(c, r) {
-      c.parentElement = this;
-      const i = r ? this.children.indexOf(r) : -1;
-      if (i === -1) this.children.push(c); else this.children.splice(i, 0, c);
-      return c;
-    }
-    remove() {
-      if (!this.parentElement) return;
-      this.parentElement.children = this.parentElement.children.filter(c => c !== this);
-      this.parentElement = null;
-    }
-    addEventListener(t, fn) {
-      if (!this.listeners.has(t)) this.listeners.set(t, []);
-      this.listeners.get(t).push(fn);
-    }
-    click() {
-      if (this.disabled) return;
-      for (const fn of (this.listeners.get('click') || [])) fn({ target: this, stopPropagation() {} });
-    }
-    getBoundingClientRect() { return { left: 20, top: 400, right: 300, bottom: 440, width: 280, height: 40 }; }
-    matches(sel) {
-      if (sel.startsWith('.')) {
-        return sel.slice(1).split('.').every(c => this.classList.contains(c));
-      }
-      const m = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
-      return m ? (m[2] === undefined ? this.attrs.has(m[1]) : this.attrs.get(m[1]) === m[2]) : false;
-    }
-    closest(sel) {
-      for (let c = this; c; c = c.parentElement) if (c.matches(sel)) return c;
-      return null;
-    }
-    querySelectorAll(sel) {
-      const parts = sel.trim().split(/\s+/);
-      const out = [];
-      const walk = n => {
-        for (const c of n.children) {
-          if (parts.length === 1 ? c.matches(parts[0]) : (c.matches(parts[1]) && c.parentElement?.closest(parts[0]))) out.push(c);
-          walk(c);
-        }
-      };
-      walk(this);
-      return out;
-    }
-    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  }
-
-  let widget1 = null;
-  let widget2 = null;
+  const dom = createWidgetTestDom('/c/conv-A');
+  let widget = null;
   try {
-    const head = new MockEl('head');
-    const body = new MockEl('body');
-    const card = new MockEl('div'); card.className = 'surface-composer-card';
-    const bar = new MockEl('div');
-    const trigger = new MockEl('button'); trigger.setAttribute('data-testid', 'model-selector-trigger');
-    bar.appendChild(trigger); card.appendChild(bar); body.appendChild(card);
-
-    globalThis.document = {
-      head,
-      body,
-      visibilityState: 'visible',
-      createElement: t => new MockEl(t),
-      createTextNode: t => { const e = new MockEl('#text'); e.textContent = t; return e; },
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener() {},
-      removeEventListener() {}
-    };
-    globalThis.window = { innerWidth: 1000, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
-    globalThis.location = { pathname: '/c/conv-A' };
-    globalThis.getComputedStyle = () => ({ display: 'flex' });
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
-    let pollCb = null;
-    const origSetInterval = saved.setInterval;
-    globalThis.setInterval = (fn, ms) => {
-      if (ms === 5000) { pollCb = fn; return 999; }
-      return origSetInterval(fn, ms);
-    };
-
-    const pendingUsage = [];
-    const usageCalls = [];
-    widget1 = createComposerSkillWidget({
-      bundleHash: 'v1',
+    const bridgeActions = [];
+    const openedSections = [];
+    widget = createComposerSkillWidget({
+      bundleHash: 'v-slim-head',
+      onOpenControlPage: section => openedSections.push(section),
       bridgeCall(raw) {
         const req = JSON.parse(raw);
-        if (req.action === 'usage.stats') {
-          usageCalls.push(req.params);
-          pendingUsage.push(req);
-        } else {
-          queueMicrotask(() => widget1.resolveBridge(req.id, { ok: true, items: [], scope: { workspaces: [] }, stats: {} }));
-        }
-      }
-    });
-
-    document.querySelector('.agy-sg-trigger').click();
-    const pop = document.getElementById('agy-skill-guide-popover');
-    pop.querySelectorAll('.agy-sg-tab').find(b => b.textContent === '统计').click();
-    await new Promise(r => setTimeout(r, 10));
-
-    pop.querySelectorAll('.agy-sg-filter').find(b => b.textContent === '7天').click();
-    pop.querySelectorAll('.agy-sg-filter').find(b => b.textContent === '当前对话').click();
-    assert.equal(usageCalls.length, 3);
-    assert.deepEqual(usageCalls[2], { conversationId: 'conv-A', range: '7d', scope: 'current', force: false });
-
-    const reqInit = pendingUsage.shift();
-    pendingUsage.shift();
-    const reqLatest = pendingUsage.shift();
-    widget1.resolveBridge(reqLatest.id, {
-      ok: true,
-      summary: { totalUses: 4, uniqueSkills: 2, totalConversations: 1 },
-      ranking: [{ name: 'skill-latest', count: 4, lastUsedAt: new Date().toISOString() }],
-      recent: []
-    });
-    await new Promise(r => setTimeout(r, 10));
-    widget1.resolveBridge(reqInit.id, {
-      ok: true,
-      summary: { totalUses: 99, uniqueSkills: 9, totalConversations: 9 },
-      ranking: [{ name: 'skill-stale', count: 99, lastUsedAt: new Date().toISOString() }],
-      recent: []
-    });
-    await new Promise(r => setTimeout(r, 10));
-    assert.deepEqual(pop.querySelectorAll('.agy-sg-kpi-val').map(k => k.textContent), ['4', '2', '1']);
-
-    globalThis.location.pathname = '/c/conv-B';
-    pollCb();
-    await new Promise(r => setTimeout(r, 10));
-    const reqConvB = pendingUsage.pop();
-    assert.equal(reqConvB?.params?.conversationId, 'conv-B');
-    widget1.resolveBridge(reqConvB.id, {
-      ok: true,
-      summary: { totalUses: 2, uniqueSkills: 1, totalConversations: 1 },
-      ranking: [{ name: 'skill-b', count: 2, lastUsedAt: new Date().toISOString() }],
-      recent: []
-    });
-    await new Promise(r => setTimeout(r, 10));
-    assert.deepEqual(pop.querySelectorAll('.agy-sg-kpi-val').map(k => k.textContent), ['2', '1', '1']);
-
-    widget1.dispose();
-    const hotCalls = [];
-    widget2 = createComposerSkillWidget({
-      bundleHash: 'v2',
-      bridgeCall(raw) {
-        const req = JSON.parse(raw);
-        if (req.action === 'usage.stats') {
-          hotCalls.push(req.params);
-          queueMicrotask(() => widget2.resolveBridge(req.id, {
+        bridgeActions.push(req.action);
+        if (req.action === 'predict.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
             ok: true,
-            summary: { totalUses: 2, uniqueSkills: 1, totalConversations: 1 },
-            ranking: [{ name: 'skill-b', count: 2, lastUsedAt: new Date().toISOString() }],
-            recent: []
+            hasTranscript: true,
+            readyForAutoPredict: false,
+            transcriptSignature: 'sig-slim',
+            stale: false,
+            settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: false },
+            cachedPrediction: null
           }));
-        } else {
-          queueMicrotask(() => widget2.resolveBridge(req.id, { ok: true, items: [], scope: { workspaces: [] }, stats: {} }));
+        } else if (req.action === 'context.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
+            ok: true,
+            hasTranscript: true,
+            readyForAutoEvaluate: false,
+            transcriptSignature: 'sig-slim',
+            gate: { metrics: null },
+            cachedAdvice: null
+          }));
+        } else if (req.action === 'predict.run') {
+          queueMicrotask(() => widget.resolveBridge(req.id, { ok: false, error: '预测失败' }));
         }
       }
     });
-    await new Promise(r => setTimeout(r, 15));
-    assert.equal(hotCalls.length, 1);
-    assert.deepEqual(hotCalls[0], { conversationId: 'conv-B', range: '7d', scope: 'current', force: false });
-    const pop2 = document.getElementById('agy-skill-guide-popover');
-    assert.deepEqual(pop2.querySelectorAll('.agy-sg-kpi-val').map(k => k.textContent), ['2', '1', '1']);
+
+    await new Promise(r => setTimeout(r, 10));
+    const triggerBtn = document.querySelector('.agy-sg-trigger');
+    assert.equal(triggerBtn.textContent, '');
+    assert.equal(triggerBtn.getAttribute('aria-label'), 'Skill 助手');
+    triggerBtn.click();
+    await new Promise(r => setTimeout(r, 10));
+
+    let pop = document.getElementById('agy-skill-guide-popover');
+    assert.ok(pop);
+    assert.equal(pop.querySelector('.agy-sg-pop-head'), null);
+    assert.equal(pop.querySelector('.agy-sg-tabs'), null);
+    assert.equal(pop.querySelector('[data-sg-open-skills-page="true"]'), null);
+    assert.equal(pop.querySelector('[data-sg-open-settings="true"]'), null);
+    assert.equal(pop.querySelector('[data-sg-close="true"]'), null);
+    assert.equal(bridgeActions.includes('skills.list'), false);
+    assert.equal(bridgeActions.includes('usage.stats'), false);
+
+    // Re-clicking trigger toggles popover closed cleanly (native close affordance)
+    triggerBtn.click();
+    assert.equal(document.getElementById('agy-skill-guide-popover'), null);
+    triggerBtn.click();
+    await new Promise(r => setTimeout(r, 10));
+    pop = document.getElementById('agy-skill-guide-popover');
+    assert.ok(pop);
+
+    // Error state '设置' button closes popover and opens Control Page settings tab
+    pop.querySelector('[data-sg-predict-run="true"]').click();
+    await new Promise(r => setTimeout(r, 10));
+    const errSettingsBtn = pop.querySelector('[data-sg-error-settings="true"]');
+    assert.ok(errSettingsBtn);
+    errSettingsBtn.click();
+    assert.deepEqual(openedSections, ['settings']);
+    assert.equal(document.getElementById('agy-skill-guide-popover'), null);
   } finally {
-    widget1?.dispose();
-    widget2?.dispose();
-    delete globalThis.__agySkillGuideHotState;
-    if (saved.hotState !== undefined) globalThis.__agySkillGuideHotState = saved.hotState;
-    globalThis.document = saved.document;
-    globalThis.window = saved.window;
-    globalThis.location = saved.location;
-    globalThis.getComputedStyle = saved.getComputedStyle;
-    globalThis.MutationObserver = saved.MutationObserver;
-    globalThis.setInterval = saved.setInterval;
+    dom.restore(widget);
   }
 });
 
@@ -862,7 +712,7 @@ test('createComposerSkillWidget preserves scroll position across polls, backgrou
     assert.equal(predBody1.scrollTop, 180);
 
     // 1b. Manual predict.run returning { ...record, fromCache: false } followed by predict.status without fromCache preserves body node
-    pop.querySelector('.agy-sg-btn.primary').click();
+    pop.querySelector('[data-sg-predict-run="true"]').click();
     const manualRun = pendingPredictRun.shift();
     const runRecord = {
       ...cachedPred,
@@ -880,23 +730,6 @@ test('createComposerSkillWidget preserves scroll position across polls, backgrou
     assert.equal(pop.querySelector('.agy-sg-pop-body'), predBodyAfterRun);
     assert.equal(predBodyAfterRun.scrollTop, 180);
 
-    // 4. loadSkills finishing while on 'predict' tab updates Skill (0) -> Skill (2) in-place without touching body
-    const reqSkills1 = pendingSkills.shift();
-    widget.resolveBridge(reqSkills1.id, {
-      ok: true,
-      items: [
-        { name: 'skill-one', displayTitle: 'Skill One', source: 'global', displaySummary: '说明1', displayPrompts: ['/skill-one'] },
-        { name: 'skill-two', displayTitle: 'Skill Two', source: 'workspace', workspaceName: 'agy-skill-guide', displaySummary: '说明2', displayPrompts: ['/skill-two'] }
-      ],
-      scope: { workspaces: [{ name: 'agy-skill-guide', path: '/tmp/agy-skill-guide' }] },
-      stats: { pendingEnabled: 1 }
-    });
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('.agy-sg-pop-body'), predBodyAfterRun);
-    assert.equal(predBodyAfterRun.scrollTop, 180);
-    assert.equal(pop.querySelector('[data-sg-tab="skills"]').textContent, 'Skill (2)');
-    assert.equal(pop.querySelector('.agy-sg-scope'), null);
-
     // 2. Changed predict.status (stale: true) updates view AND preserves scrollTop
     statusReply = {
       ...statusReply,
@@ -908,103 +741,12 @@ test('createComposerSkillWidget preserves scroll position across polls, backgrou
     const predBody2 = pop.querySelector('.agy-sg-pop-body');
     assert.notEqual(predBody2, predBodyAfterRun);
     assert.equal(predBody2.scrollTop, 180);
-    assert.equal(pop.querySelector('.agy-sg-tag.warn')?.textContent, '对话进行中');
-
-    // Switch to 'skills' tab (resets scrollTop to 0)
-    pop.querySelector('[data-sg-tab="skills"]').click();
-    await new Promise(r => setTimeout(r, 10));
-    const skillsBody1 = pop.querySelector('.agy-sg-pop-body');
-    assert.equal(skillsBody1.scrollTop, 0);
-
-    // 5. Focused search input with trailing space + backward selection + scrollTop preserved in-place across guides.generate refresh
-    skillsBody1.scrollTop = 220;
-    const searchEl = skillsBody1.querySelector('.agy-sg-search');
-    searchEl.focus();
-    searchEl.value = 'skill ';
-    searchEl.setSelectionRange(6, 6, 'forward');
-    searchEl.dispatch('input');
-
-    skillsBody1.querySelector('.agy-sg-banner .agy-sg-btn.primary').click();
-    assert.equal(pendingGuides.length, 1);
-    widget.resolveBridge(pendingGuides.shift().id, {
-      ok: true,
-      items: [
-        { name: 'skill-one', displayTitle: 'Skill One 中文', source: 'global', displaySummary: '说明1', displayPrompts: ['/skill-one'] },
-        { name: 'skill-two', displayTitle: 'Skill Two 中文', source: 'workspace', workspaceName: 'agy-skill-guide', displaySummary: '说明2', displayPrompts: ['/skill-two'] }
-      ],
-      stats: { pendingEnabled: 0 },
-      remainingPending: 0,
-      generatedCount: 2
-    });
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('.agy-sg-pop-body'), skillsBody1);
-    assert.equal(skillsBody1.querySelector('.agy-sg-search'), searchEl);
-    assert.equal(docState.activeElement, searchEl);
-    assert.equal(searchEl.value, 'skill ');
-    assert.equal(searchEl.selectionStart, 6);
-    assert.equal(searchEl.selectionEnd, 6);
-    assert.equal(skillsBody1.scrollTop, 220);
-
-    // Also test leading spaces + backward selection during in-flight loadSkills on reopen
-    searchEl.value = '  skill';
-    searchEl.setSelectionRange(1, 5, 'backward');
-    searchEl.dispatch('input');
-    pop.querySelector('.agy-sg-icon-btn').click();
-    document.querySelector('.agy-sg-trigger').click();
-    pop = document.getElementById('agy-skill-guide-popover');
-    const skillsBodyReopen = pop.querySelector('.agy-sg-pop-body');
-    skillsBodyReopen.scrollTop = 240;
-    const searchReopen = skillsBodyReopen.querySelector('.agy-sg-search');
-    searchReopen.focus();
-    searchReopen.setSelectionRange(1, 5, 'backward');
-    widget.resolveBridge(pendingSkills.shift().id, {
-      ok: true,
-      items: [
-        { name: 'skill-one', displayTitle: 'Skill One 新', source: 'global', displaySummary: '说明1', displayPrompts: ['/skill-one'] },
-        { name: 'skill-two', displayTitle: 'Skill Two 新', source: 'workspace', workspaceName: 'agy-skill-guide', displaySummary: '说明2', displayPrompts: ['/skill-two'] }
-      ],
-      scope: { workspaces: [{ name: 'agy-skill-guide', path: '/tmp/agy-skill-guide' }] },
-      stats: { pendingEnabled: 0 }
-    });
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('.agy-sg-pop-body'), skillsBodyReopen);
-    assert.equal(skillsBodyReopen.querySelector('.agy-sg-search'), searchReopen);
-    assert.equal(searchReopen.value, '  skill');
-    assert.equal(searchReopen.selectionStart, 1);
-    assert.equal(searchReopen.selectionEnd, 5);
-    assert.equal(searchReopen.selectionDirection, 'backward');
-    assert.equal(skillsBodyReopen.scrollTop, 240);
-
-    // 3. On 'skills' tab with scrollTop = 240, background auto-predict does NOT recreate body or reset scrollTop
-    statusReply = {
-      ...statusReply,
-      stale: false,
-      transcriptSignature: 'sig-2'
-    };
-    pollCb();
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pendingPredictRun.length, 1);
-    assert.equal(pop.querySelector('.agy-sg-pop-body'), skillsBodyReopen);
-    assert.equal(skillsBodyReopen.scrollTop, 240);
-
-    const reqPred = pendingPredictRun.shift();
-    widget.resolveBridge(reqPred.id, {
-      ok: true,
-      prediction: {
-        updatedAt: '2026-12-04T00:05:00.000Z',
-        transcriptSignature: 'sig-2',
-        stage: '修复完成',
-        predictions: [{ name: 'skill-b', displayTitle: 'Skill B', confidence: 'high', reason: '新理由', prompt: '/skill-b' }]
-      }
-    });
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('.agy-sg-pop-body'), skillsBodyReopen);
-    assert.equal(skillsBodyReopen.scrollTop, 240);
-
-    // 6. Switching tabs resets body.scrollTop to 0
-    pop.querySelectorAll('.agy-sg-tab').find(b => b.textContent === '统计').click();
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('.agy-sg-pop-body').scrollTop, 0);
+    assert.equal(pop.querySelector('.agy-sg-predict-bar .agy-sg-tag.warn')?.textContent, '对话进行中');
+    assert.equal(pop.querySelector('.agy-sg-stage-row'), null);
+    assert.equal(pop.querySelector('.agy-sg-prompt'), null);
+    assert.equal(pop.querySelector('.agy-sg-card')?.tagName, 'BUTTON');
+    assert.equal(pendingSkills.length, 0);
+    assert.equal(pendingGuides.length, 0);
   } finally {
     widget?.dispose();
     delete globalThis.__agySkillGuideHotState;
@@ -1092,7 +834,8 @@ function createWidgetTestDom(pathname = '/c/conv-A') {
     matches(sel) {
       if (sel.startsWith('.')) return sel.slice(1).split('.').every(c => this.classList.contains(c));
       const m = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
-      return m ? (m[2] === undefined ? this.attrs.has(m[1]) : this.attrs.get(m[1]) === m[2]) : false;
+      if (m) return m[2] === undefined ? this.attrs.has(m[1]) : this.attrs.get(m[1]) === m[2];
+      return /^[a-z]+$/i.test(sel) ? this.tagName === sel.toUpperCase() : false;
     }
     closest(sel) {
       for (let c = this; c; c = c.parentElement) if (c.matches(sel)) return c;
@@ -1253,53 +996,31 @@ test('createComposerSkillWidget keeps autoChk synced and isolates in-flight requ
     await new Promise(r => setTimeout(r, 10));
     assert.equal(chk().checked, true);
 
-    // 2. Closing popover, switching to conv-B, and reopening via togglePopover clears conv-A's predictResult
-    pop.querySelector('.agy-sg-icon-btn').click();
+    // 2. Closing popover via trigger toggle, switching to conv-B, and reopening clears conv-A's predictResult
+    document.querySelector('.agy-sg-trigger').click();
     globalThis.location.pathname = '/c/conv-B';
     document.querySelector('.agy-sg-trigger').click();
     pop = document.getElementById('agy-skill-guide-popover');
     await new Promise(r => setTimeout(r, 10));
     assert.equal(pop.querySelectorAll('.agy-sg-card-title').length, 0);
 
-    // 3. Switching conversations while predict.run and guides.generate are in-flight isolates conv-B
+    // 3. Switching conversations while predict.run is in-flight isolates conv-B
     globalThis.location.pathname = '/c/conv-A';
     pollCb();
     await new Promise(r => setTimeout(r, 10));
-    pop.querySelector('.agy-sg-btn.primary').click();
+    pop.querySelector('[data-sg-predict-run="true"]').click();
     assert.equal(pendingPredictRun.length, 1);
-
-    pop.querySelector('[data-sg-tab="skills"]').click();
-    await new Promise(r => setTimeout(r, 10));
-    pop.querySelector('.agy-sg-banner .agy-sg-btn.primary').click();
-    assert.equal(pendingGuides.length, 1);
+    const loadingBtnRun = pop.querySelector('[data-sg-predict-run="true"]');
+    assert.equal(loadingBtnRun.textContent, '预测');
+    assert.equal(loadingBtnRun.disabled, true);
+    assert.equal(loadingBtnRun.getAttribute('aria-busy'), 'true');
 
     globalThis.location.pathname = '/c/conv-B';
     pollCb();
     await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('[data-sg-tab="skills"]').textContent, 'Skill (1)');
-    assert.deepEqual(pop.querySelectorAll('.agy-sg-card-title').map(el => el.textContent), ['Only B']);
-
-    // Resolving stale conv-A guides.generate must NOT corrupt conv-B or issue a conv-B guides call
-    widget.resolveBridge(pendingGuides.shift().id, {
-      ok: true,
-      items: [
-        { name: 'a1', displayTitle: 'A1 中文', source: 'global', displaySummary: 'A1', displayPrompts: ['/a1'] },
-        { name: 'a2', displayTitle: 'A2', source: 'global', displaySummary: 'A2', displayPrompts: ['/a2'] }
-      ],
-      stats: { pendingEnabled: 1 },
-      remainingPending: 1,
-      generatedCount: 1
-    });
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('[data-sg-tab="skills"]').textContent, 'Skill (1)');
-    assert.deepEqual(pop.querySelectorAll('.agy-sg-card-title').map(el => el.textContent), ['Only B']);
-    assert.equal(guidesCalls.some(c => c.conversationId === 'conv-B'), false);
-
-    // Switching back to predict tab on conv-B must NOT be locked by conv-A's in-flight predict.run
-    pop.querySelectorAll('.agy-sg-tab').find(b => b.textContent === '预测下一步').click();
-    await new Promise(r => setTimeout(r, 10));
-    const btnRun = pop.querySelector('.agy-sg-btn.primary');
-    assert.equal(btnRun.textContent, '预测下一步');
+    const btnRun = pop.querySelector('[data-sg-predict-run="true"]');
+    assert.equal(btnRun.textContent, '预测');
+    assert.equal(btnRun.getAttribute('aria-label'), '预测下一步');
     assert.equal(btnRun.disabled, false);
 
     widget.resolveBridge(pendingPredictRun.shift().id, {
@@ -1313,12 +1034,14 @@ test('createComposerSkillWidget keeps autoChk synced and isolates in-flight requ
     });
     await new Promise(r => setTimeout(r, 10));
     assert.equal(pop.querySelectorAll('.agy-sg-card-title').length, 0);
+    assert.equal(pendingGuides.length, 0);
+    assert.equal(guidesCalls.length, 0);
   } finally {
     dom.restore(widget);
   }
 });
 
-test('createComposerSkillWidget renders stage and empty recommendation notice when predictions array is empty', async () => {
+test('createComposerSkillWidget omits stage text and renders empty recommendation notice when predictions array is empty', async () => {
   const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
   const dom = createWidgetTestDom('/c/conv-empty');
   let widget = null;
@@ -1360,127 +1083,22 @@ test('createComposerSkillWidget renders stage and empty recommendation notice wh
 
     await new Promise(r => setTimeout(r, 10));
     const triggerBtn = document.querySelector('.agy-sg-trigger');
+    assert.equal(triggerBtn.textContent, '');
+    assert.equal(triggerBtn.getAttribute('aria-label'), 'Skill 助手');
     triggerBtn.click();
     await new Promise(r => setTimeout(r, 10));
     const pop = document.getElementById('agy-skill-guide-popover');
-    assert.match(pop.textContent, /点击「预测下一步」/);
+    assert.equal(pop.querySelector('[data-sg-model-chip="true"]'), null);
+    assert.equal(pop.querySelector('.agy-sg-empty'), null);
+    assert.doesNotMatch(pop.textContent, /点击「预测下一步」|内置 flash/);
 
-    pop.querySelector('.agy-sg-btn.primary').click();
+    pop.querySelector('[data-sg-predict-run="true"]').click();
     await new Promise(r => setTimeout(r, 10));
 
-    assert.match(pop.textContent, /当前阶段：常规技术问答/);
-    assert.match(pop.textContent, /当前对话阶段暂无需推荐特定 Skill。/);
-    assert.doesNotMatch(pop.textContent, /点击「预测下一步」/);
+    assert.doesNotMatch(pop.textContent, /当前阶段/);
+    assert.equal(pop.querySelector('.agy-sg-stage-row'), null);
+    assert.match(pop.textContent, /暂无需推荐 Skill/);
     assert.equal(triggerBtn.classList.contains('has-pred'), false);
-  } finally {
-    dom.restore(widget);
-  }
-});
-
-test('createComposerSkillWidget counts only action skills in tab, collapses background skills by default, and reveals matches on search', async () => {
-  const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
-  const dom = createWidgetTestDom('/c/conv-layered');
-  let widget = null;
-  try {
-    widget = createComposerSkillWidget({
-      bundleHash: 'v-layered',
-      bridgeCall(raw) {
-        const req = JSON.parse(raw);
-        if (req.action === 'predict.status') {
-          queueMicrotask(() => widget.resolveBridge(req.id, {
-            ok: true,
-            hasTranscript: false,
-            readyForAutoPredict: false,
-            settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: false },
-            cachedPrediction: null
-          }));
-        } else if (req.action === 'skills.list') {
-          queueMicrotask(() => widget.resolveBridge(req.id, {
-            ok: true,
-            items: [
-              {
-                name: 'pstack-architect',
-                displayTitle: '架构设计',
-                slashCommand: '/pstack-architect',
-                source: 'plugin',
-                pluginName: 'pstack',
-                triggerMode: 'manual',
-                copilotRole: 'action',
-                displaySummary: '主动调用的架构评审',
-                displayPrompts: ['/pstack-architect']
-              },
-              {
-                name: 'ego-browser',
-                displayTitle: 'Ego 浏览器',
-                slashCommand: '/ego-browser',
-                source: 'global',
-                triggerMode: 'both',
-                copilotRole: 'background',
-                displaySummary: '规则接管的浏览器自动化',
-                displayPrompts: ['/ego-browser']
-              },
-              {
-                name: 'conversations',
-                displayTitle: '会话管理',
-                slashCommand: '',
-                source: 'builtin',
-                triggerMode: 'auto',
-                copilotRole: 'background',
-                displaySummary: '后台会话工具',
-                displayPrompts: ['帮我用 conversations']
-              },
-              {
-                name: 'swarm_monitor',
-                displayTitle: '群组监控',
-                slashCommand: '',
-                source: 'builtin',
-                triggerMode: 'auto',
-                internalOnly: true,
-                copilotRole: 'background',
-                displaySummary: '内部监控器',
-                displayPrompts: []
-              }
-            ],
-            scope: { workspaces: [] },
-            stats: { pendingEnabled: 0 }
-          }));
-        }
-      }
-    });
-
-    await new Promise(r => setTimeout(r, 10));
-    document.querySelector('.agy-sg-trigger').click();
-    await new Promise(r => setTimeout(r, 10));
-    const pop = document.getElementById('agy-skill-guide-popover');
-    pop.querySelector('[data-sg-tab="skills"]').click();
-    await new Promise(r => setTimeout(r, 10));
-
-    assert.equal(pop.querySelector('[data-sg-tab="skills"]').textContent, 'Skill (1)');
-    assert.deepEqual(pop.querySelectorAll('.agy-sg-card-title').map(el => el.textContent), ['架构设计']);
-
-    const bgToggle = pop.querySelector('[data-sg-bg-toggle="true"]');
-    assert.ok(bgToggle);
-    assert.match(bgToggle.textContent, /另有 2 个后台自动生效的能力/);
-
-    // Clicking the toggle expands background skills, omitting prompt button on auto-only skills
-    bgToggle.click();
-    assert.deepEqual(pop.querySelectorAll('.agy-sg-card-title').map(el => el.textContent), ['架构设计', 'Ego 浏览器', '会话管理']);
-    assert.equal(pop.querySelectorAll('.agy-sg-prompt').length, 2);
-    assert.equal(pop.querySelectorAll('.agy-sg-bg-note').length, 1);
-
-    // Collapsing and searching reveals matching background skill automatically, but keeps internalOnly hidden
-    pop.querySelector('[data-sg-bg-toggle="true"]').click();
-    assert.deepEqual(pop.querySelectorAll('.agy-sg-card-title').map(el => el.textContent), ['架构设计']);
-
-    const searchInput = pop.querySelector('.agy-sg-search');
-    searchInput.value = 'swarm_monitor';
-    searchInput.dispatch('input');
-    assert.equal(pop.querySelectorAll('.agy-sg-card-title').length, 0);
-
-    searchInput.value = 'ego';
-    searchInput.dispatch('input');
-    assert.deepEqual(pop.querySelectorAll('.agy-sg-card-title').map(el => el.textContent), ['Ego 浏览器']);
-    assert.match(pop.textContent, /后台自动生效（1）/);
   } finally {
     dom.restore(widget);
   }
@@ -1523,7 +1141,7 @@ test('createComposerSkillWidget skips predict.status polling on idle ticks when 
   }
 });
 
-test('createComposerSkillWidget renders Context Advisor card, inserts /compact focus, and creates handoff conversation', async () => {
+test('createComposerSkillWidget renders Context Advisor card, inserts /compact focus, and inserts handoff summary into composer', async () => {
   const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
   const dom = createWidgetTestDom('/c/conv-ctx-ui');
   let widget = null;
@@ -1547,12 +1165,7 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
       return origCardQuery(sel);
     };
 
-    const assignedUrls = [];
-    globalThis.window.location = {
-      assign: url => { assignedUrls.push(url); }
-    };
-
-    const createdRequests = [];
+    const actions = [];
     let currentAdvice = {
       conversationId: 'conv-ctx-ui',
       transcriptSignature: 'sig-ctx-1',
@@ -1570,6 +1183,7 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
       bundleHash: 'v-ctx-ui',
       bridgeCall(raw) {
         const req = JSON.parse(raw);
+        actions.push(req.action);
         if (req.action === 'predict.status') {
           queueMicrotask(() => widget.resolveBridge(req.id, {
             ok: true,
@@ -1612,17 +1226,11 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
             ok: true,
             draft: {
               sourceConversationId: 'conv-ctx-ui',
-              projectId: 'proj-ctx',
+              channel: 'antigravity',
+              model: 'flash',
               title: '交接：完成前端验证',
               prompt: '**当前目标**\n接着验证上下文卡片 UI。'
             }
-          }));
-        } else if (req.action === 'context.handoff.create') {
-          createdRequests.push(req.params);
-          queueMicrotask(() => widget.resolveBridge(req.id, {
-            ok: true,
-            conversationId: 'conv-new-1',
-            url: '/c/conv-new-1'
           }));
         } else if (req.action === 'skills.list') {
           queueMicrotask(() => widget.resolveBridge(req.id, {
@@ -1648,10 +1256,15 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
     assert.match(ctxCard.textContent, /建议压缩上下文/);
     assert.match(ctxCard.textContent, /\/compact 保留认证重构结论/);
 
-    // Dismissing clears warn dot and shows quiet state
+    // Dismissing clears warn dot, hides quiet bar, and keeps eval shortcut on predict bar (no standalone handoff)
     pop.querySelector('[data-sg-context-dismiss="true"]').click();
     assert.equal(triggerBtn.classList.contains('has-ctx-warn'), false);
-    assert.equal(pop.querySelector('[data-sg-context-card="true"]').getAttribute('data-context-action'), 'dismissed');
+    assert.equal(pop.querySelector('[data-sg-context-card="true"]'), null);
+    assert.equal(pop.querySelector('[data-sg-context-handoff="true"]'), null);
+    const evalBtn = pop.querySelector('[data-sg-context-eval="true"]');
+    assert.equal(evalBtn?.textContent, '评估');
+    assert.equal(evalBtn?.getAttribute('aria-label'), '评估上下文');
+    assert.ok(evalBtn?.querySelector('svg'));
 
     // Re-evaluate switches advice to handoff
     pop.querySelector('[data-sg-context-eval="true"]').click();
@@ -1663,37 +1276,18 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
     pop.querySelector('[data-sg-context-compact="true"]').click();
     assert.equal(insertedText, '/compact');
 
-    // Reopen and test full handoff draft -> edit -> create & navigate flow
+    // Reopen and click handoff -> directly inserts draft.prompt into composer and closes popover (no subview form)
+    insertedText = '';
     triggerBtn.click();
     await new Promise(r => setTimeout(r, 15));
     const pop2 = document.getElementById('agy-skill-guide-popover');
     pop2.querySelector('[data-sg-context-handoff="true"]').click();
     await new Promise(r => setTimeout(r, 15));
 
-    const titleInput = pop2.querySelector('[data-sg-handoff-title="true"]');
-    const modelSel = pop2.querySelector('[data-sg-handoff-model="true"]');
-    const promptArea = pop2.querySelector('[data-sg-handoff-prompt="true"]');
-    assert.equal(titleInput.value, '交接：完成前端验证');
-    assert.match(promptArea.value, /当前目标/);
-
-    titleInput.value = '自定义交接标题';
-    titleInput.dispatch('input');
-    modelSel.value = 'pro';
-    modelSel.dispatch('change');
-    promptArea.value = '更新后的交接 Prompt';
-    promptArea.dispatch('input');
-
-    pop2.querySelector('[data-sg-handoff-create="true"]').click();
-    await new Promise(r => setTimeout(r, 15));
-
-    assert.deepEqual(createdRequests, [{
-      conversationId: 'conv-ctx-ui',
-      title: '自定义交接标题',
-      prompt: '更新后的交接 Prompt',
-      model: 'pro',
-      expectedProjectId: 'proj-ctx'
-    }]);
-    assert.deepEqual(assignedUrls, ['/c/conv-new-1']);
+    assert.equal(document.getElementById('agy-skill-guide-popover'), null);
+    assert.equal(insertedText, '**当前目标**\n接着验证上下文卡片 UI。');
+    assert.match(document.body.querySelector('.agy-sg-toast')?.textContent || '', /已填入交接摘要/);
+    assert.equal(actions.includes('context.handoff.create'), false);
 
     // Stale cached advice suppresses warn dot and renders quiet updated state
     const staleDom = createWidgetTestDom('/c/conv-ctx-stale');
@@ -1748,21 +1342,20 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
       staleTrigger.click();
       await new Promise(r => setTimeout(r, 15));
       const stalePop = document.getElementById('agy-skill-guide-popover');
-      const staleCard = stalePop.querySelector('[data-sg-context-card="true"]');
-      assert.equal(staleCard.getAttribute('data-context-action'), 'compact');
-      assert.match(staleCard.textContent, /上下文已更新/);
+      assert.equal(stalePop.querySelector('[data-sg-context-card="true"]'), null);
+      assert.doesNotMatch(stalePop.textContent, /上下文已更新/);
       assert.ok(stalePop.querySelector('[data-sg-context-eval="true"]'));
       assert.equal(stalePop.querySelector('[data-sg-context-compact="true"]'), null);
     } finally {
       staleDom.restore(staleWidget);
     }
 
-    // Existing composer draft is preserved when clicking /compact (copied instead of appended) + create retry keeps edits + stale banner refreshes in place
+    // Existing composer draft is preserved when clicking /compact (copied) + inline handoff error allows retry & falls back to clipboard
     const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const draftDom = createWidgetTestDom('/c/conv-ctx-draft');
     let draftWidget = null;
     try {
-      let draftText = '正在写一半的消息';
+      const draftText = '正在写一半的消息';
       let copiedText = '';
       const origExecCommand = document.execCommand;
       document.execCommand = (cmd, _ui, val) => {
@@ -1785,9 +1378,7 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
         return origDCardQuery(sel);
       };
 
-      let ctxSig = 'sig-d1';
-      let failCreateOnce = true;
-      const createCalls = [];
+      let failDraftOnce = true;
       let draftCalls = 0;
 
       draftWidget = createComposerSkillWidget({
@@ -1799,7 +1390,7 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
               ok: true,
               hasTranscript: true,
               readyForAutoPredict: false,
-              transcriptSignature: ctxSig,
+              transcriptSignature: 'sig-d1',
               settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: false, autoContextAdvice: false },
               cachedPrediction: null
             }));
@@ -1807,7 +1398,7 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
             queueMicrotask(() => draftWidget.resolveBridge(req.id, {
               ok: true,
               hasTranscript: true,
-              transcriptSignature: ctxSig,
+              transcriptSignature: 'sig-d1',
               readyForAutoEvaluate: false,
               autoContextAdvice: false,
               gate: { shouldAutoEvaluate: false, triggers: [], metrics: { formattedTokens: '130k', userTurns: 12 } },
@@ -1825,23 +1416,19 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
             }));
           } else if (req.action === 'context.handoff.draft') {
             draftCalls += 1;
-            queueMicrotask(() => draftWidget.resolveBridge(req.id, {
-              ok: true,
-              draft: {
-                sourceConversationId: 'conv-ctx-draft',
-                transcriptSignature: 'sig-d1',
-                projectId: 'proj-d',
-                title: '初始交接标题',
-                prompt: '初始交接 Prompt'
-              }
-            }));
-          } else if (req.action === 'context.handoff.create') {
-            createCalls.push(req.params);
-            if (failCreateOnce) {
-              failCreateOnce = false;
-              queueMicrotask(() => draftWidget.resolveBridge(req.id, { ok: false, error: '临时创建失败' }));
+            if (failDraftOnce) {
+              failDraftOnce = false;
+              queueMicrotask(() => draftWidget.resolveBridge(req.id, { ok: false, error: '临时生成失败' }));
             } else {
-              queueMicrotask(() => draftWidget.resolveBridge(req.id, { ok: true, conversationId: 'conv-d-new' }));
+              queueMicrotask(() => draftWidget.resolveBridge(req.id, {
+                ok: true,
+                draft: {
+                  sourceConversationId: 'conv-ctx-draft',
+                  transcriptSignature: 'sig-d1',
+                  title: '交接标题',
+                  prompt: '生成的交接摘要内容'
+                }
+              }));
             }
           } else if (req.action === 'skills.list') {
             queueMicrotask(() => draftWidget.resolveBridge(req.id, {
@@ -1865,33 +1452,18 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
       assert.equal(draftText, '正在写一半的消息');
       assert.equal(copiedText, '/compact 保留草稿测试');
 
-      // Open handoff, edit, hit transient create failure, verify stale banner updates in place and retry preserves edits
+      // Clicking 交接 on transient error shows inline error without closing popover, and retrying inserts (or copies on fallback)
       dPop.querySelector('[data-sg-context-handoff="true"]').click();
       await new Promise(r => setTimeout(r, 15));
       assert.equal(draftCalls, 1);
+      assert.equal(dPop.querySelector('[data-sg-handoff-error="true"]')?.textContent, '临时生成失败');
+      assert.ok(document.getElementById('agy-skill-guide-popover'));
 
-      const dPrompt = dPop.querySelector('[data-sg-handoff-prompt="true"]');
-      dPrompt.value = '用户手工编辑过的交接';
-      dPrompt.dispatch('input');
-
-      // Advance source signature while handoff editor is open -> stale banner inserted in place without losing dPrompt.value
-      ctxSig = 'sig-d2';
-      draftDom.getPollCb()();
+      dPop.querySelector('[data-sg-context-handoff="true"]').click();
       await new Promise(r => setTimeout(r, 15));
-      assert.ok(dPop.querySelector('[data-sg-handoff-stale="true"]'));
-      assert.equal(dPop.querySelector('[data-sg-handoff-prompt="true"]').value, '用户手工编辑过的交接');
-
-      dPop.querySelector('[data-sg-handoff-create="true"]').click();
-      await new Promise(r => setTimeout(r, 15));
-      const retryCreateBtn = dPop.querySelector('[data-sg-handoff-retry-create="true"]');
-      assert.ok(retryCreateBtn);
-      assert.equal(dPop.querySelector('[data-sg-handoff-prompt="true"]').value, '用户手工编辑过的交接');
-
-      retryCreateBtn.click();
-      await new Promise(r => setTimeout(r, 15));
-      assert.equal(draftCalls, 1);
-      assert.equal(createCalls.length, 2);
-      assert.equal(createCalls[1].prompt, '用户手工编辑过的交接');
+      assert.equal(draftCalls, 2);
+      assert.equal(document.getElementById('agy-skill-guide-popover'), null);
+      assert.equal(copiedText, '生成的交接摘要内容');
     } finally {
       if (origNavigatorDesc) {
         Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
@@ -1900,6 +1472,312 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
       }
       draftDom.restore(draftWidget);
     }
+  } finally {
+    dom.restore(widget);
+  }
+});
+
+function createLexicalMockEnv({ initialText = '', trailingSpaceOnMention = true, menuMounted = true, doubleBuffered = false } = {}) {
+  const nodes = initialText
+    ? [{ text: initialText, type: 'text' }]
+    : [];
+  const selectedMentions = [];
+  const queryChanges = [];
+  let focusCalls = 0;
+
+  const getJoinedText = () => nodes.map(n => n.text).join('');
+  const makeNodeHandle = idx => ({
+    getTextContent: () => nodes[idx]?.text ?? '',
+    splitText(offset) {
+      const target = nodes[idx];
+      if (!target || offset <= 0 || offset >= target.text.length) return [];
+      const firstText = target.text.slice(0, offset);
+      const secondText = target.text.slice(offset);
+      target.text = firstText;
+      nodes.splice(idx + 1, 0, { text: secondText, type: 'text' });
+      return [makeNodeHandle(idx), makeNodeHandle(idx + 1)];
+    },
+    replace(replacement) {
+      nodes[idx] = { text: replacement.text, type: 'mention', name: replacement.name };
+    }
+  });
+
+  const editor = {
+    get textContent() { return getJoinedText(); },
+    focus() { focusCalls += 1; },
+    __lexicalEditor: {
+      getEditorState() {
+        return {
+          _nodeMap: new Map([['root', {
+            getTextContent: () => getJoinedText(),
+            getLastDescendant() {
+              return nodes.length ? makeNodeHandle(nodes.length - 1) : null;
+            },
+            selectEnd() {
+              return {
+                insertText(t) {
+                  if (nodes.length && nodes[nodes.length - 1].type === 'text') {
+                    nodes[nodes.length - 1].text += t;
+                  } else {
+                    nodes.push({ text: t, type: 'text' });
+                  }
+                }
+              };
+            }
+          }]]),
+          read(fn) { return fn(); }
+        };
+      },
+      update(fn) { fn(); }
+    }
+  };
+
+  const makeOpt = (kind, name) => (kind === 'slashCommand'
+    ? { key: name, item: { scopeItem: { case: 'slashCommand', value: { info: { name } } } } }
+    : { key: name, item: { scopeItem: { case: 'recipe', value: { title: name, name } } } });
+
+  const allOptions = [
+    makeOpt('slashCommand', 'compact-extra'),
+    makeOpt('slashCommand', 'compact'),
+    makeOpt('recipe', 'interface-review'),
+    makeOpt('recipe', 'pstack-blast-radius')
+  ];
+
+  const menuProps = menuMounted ? {
+    options: [],
+    selectOptionAndCleanUp(opt) {
+      const names = [];
+      const sc = opt.item?.scopeItem;
+      if (sc?.case === 'slashCommand') names.push(sc.value.info.name);
+      if (sc?.case === 'recipe') names.push(sc.value.title);
+      const name = names[0] || opt.key;
+      selectedMentions.push(name);
+      // Replace trailing /<cmd> in the last text node with a mention node
+      const lastIdx = nodes.length - 1;
+      const suffix = trailingSpaceOnMention ? ' ' : '';
+      if (lastIdx >= 0 && nodes[lastIdx].type === 'text') {
+        const needle = `/${name}`;
+        const pos = nodes[lastIdx].text.lastIndexOf(needle);
+        if (pos >= 0) {
+          const before = nodes[lastIdx].text.slice(0, pos);
+          const replaced = [];
+          if (before) replaced.push({ text: before, type: 'text' });
+          replaced.push({ text: `[mention:/${name}]${suffix}`, type: 'mention', name });
+          nodes.splice(lastIdx, 1, ...replaced);
+        }
+      }
+    }
+  } : null;
+
+  const pluginProps = {
+    options: [],
+    triggerFn: p => (p ? ['/', p] : null),
+    onQueryChange(q) {
+      queryChanges.push(q);
+      if (q) {
+        const filtered = allOptions.filter(o => o.key.includes(q));
+        pluginProps.options = filtered;
+        if (menuProps) menuProps.options = filtered;
+      } else {
+        pluginProps.options = [];
+        if (menuProps) menuProps.options = [];
+      }
+    },
+    onSelectOption(opt, queryNode, cleanup) {
+      const sc = opt.item?.scopeItem;
+      const name = sc?.case === 'slashCommand' ? sc.value.info.name : sc?.value?.title;
+      selectedMentions.push(name);
+      const suffix = trailingSpaceOnMention ? ' ' : '';
+      queryNode?.replace?.({ text: `[mention:/${name}]${suffix}`, name });
+      cleanup?.();
+    }
+  };
+
+  const makeTree = opts => {
+    const rootStateNode = { current: null };
+    const rootFiber = { return: null, stateNode: rootStateNode };
+    const composerFiber = { return: rootFiber, memoizedProps: { initialConfig: {} } };
+    const menuChildFiber = menuProps ? { return: null, memoizedProps: { menuProps }, child: null, sibling: null } : null;
+    const pluginFiber = {
+      return: composerFiber,
+      memoizedProps: opts.active ? pluginProps : { ...pluginProps, options: [] },
+      child: menuChildFiber,
+      sibling: null
+    };
+    if (menuChildFiber) menuChildFiber.return = pluginFiber;
+    composerFiber.child = pluginFiber;
+    const editorFiber = { return: composerFiber };
+    return { rootFiber, rootStateNode, editorFiber };
+  };
+
+  const treeA = makeTree({ active: !doubleBuffered });
+  const treeB = doubleBuffered ? makeTree({ active: true }) : null;
+  if (doubleBuffered) {
+    treeA.rootStateNode.current = treeB.rootFiber;
+    treeB.rootStateNode.current = treeB.rootFiber;
+    treeA.editorFiber.alternate = treeB.editorFiber;
+  } else {
+    treeA.rootStateNode.current = treeA.rootFiber;
+  }
+
+  editor.__reactFiber$mock = treeA.editorFiber;
+  const card = { querySelector: () => editor };
+
+  return { card, editor, nodes, selectedMentions, queryChanges, getJoinedText, getFocusCalls: () => focusCalls };
+}
+
+test('insertPromptIntoComposer bypasses typeahead for plain text and file paths', async () => {
+  const env = createLexicalMockEnv();
+  assert.equal(await insertPromptIntoComposer(env.card, '普通说明文本'), true);
+  assert.equal(env.getJoinedText(), '普通说明文本');
+  assert.equal(env.selectedMentions.length, 0);
+
+  const envPath = createLexicalMockEnv();
+  assert.equal(await insertPromptIntoComposer(envPath.card, '/Users/foo/bar.js'), true);
+  assert.equal(envPath.getJoinedText(), '/Users/foo/bar.js');
+  assert.equal(envPath.selectedMentions.length, 0);
+});
+
+test('insertPromptIntoComposer commits exact slash mention for bare /compact and avoids double space', async () => {
+  const bareEnv = createLexicalMockEnv({ trailingSpaceOnMention: true });
+  assert.equal(await insertPromptIntoComposer(bareEnv.card, '/compact', undefined, { pollMs: 5, timeoutMs: 80 }), true);
+  assert.deepEqual(bareEnv.selectedMentions, ['compact']);
+  assert.equal(bareEnv.getJoinedText(), '[mention:/compact] ');
+  assert.ok(bareEnv.getFocusCalls() >= 1);
+
+  const focusTrailingSpaceEnv = createLexicalMockEnv({ trailingSpaceOnMention: true });
+  assert.equal(await insertPromptIntoComposer(focusTrailingSpaceEnv.card, '/compact 保留要点', undefined, { pollMs: 5, timeoutMs: 80 }), true);
+  assert.deepEqual(focusTrailingSpaceEnv.selectedMentions, ['compact']);
+  assert.equal(focusTrailingSpaceEnv.getJoinedText(), '[mention:/compact] 保留要点');
+
+  const focusNoTrailingSpaceEnv = createLexicalMockEnv({ trailingSpaceOnMention: false });
+  assert.equal(await insertPromptIntoComposer(focusNoTrailingSpaceEnv.card, '/compact 保留要点', undefined, { pollMs: 5, timeoutMs: 80 }), true);
+  assert.deepEqual(focusNoTrailingSpaceEnv.selectedMentions, ['compact']);
+  assert.equal(focusNoTrailingSpaceEnv.getJoinedText(), '[mention:/compact] 保留要点');
+
+  const existingTextEnv = createLexicalMockEnv({ initialText: '先看看', trailingSpaceOnMention: true });
+  assert.equal(await insertPromptIntoComposer(existingTextEnv.card, '/interface-review 审查改动', undefined, { pollMs: 5, timeoutMs: 80 }), true);
+  assert.deepEqual(existingTextEnv.selectedMentions, ['interface-review']);
+  assert.equal(existingTextEnv.getJoinedText(), '先看看 [mention:/interface-review] 审查改动');
+});
+
+test('insertPromptIntoComposer handles double-buffered React fibers, direct fallback, and unknown commands', async () => {
+  const dbEnv = createLexicalMockEnv({ doubleBuffered: true, trailingSpaceOnMention: true });
+  assert.equal(await insertPromptIntoComposer(dbEnv.card, '/pstack-blast-radius 检查影响', undefined, { pollMs: 5, timeoutMs: 80 }), true);
+  assert.deepEqual(dbEnv.selectedMentions, ['pstack-blast-radius']);
+  assert.equal(dbEnv.getJoinedText(), '[mention:/pstack-blast-radius] 检查影响');
+
+  const directEnv = createLexicalMockEnv({ initialText: '前缀', menuMounted: false, trailingSpaceOnMention: false });
+  assert.equal(
+    await insertPromptIntoComposer(directEnv.card, '/compact 收口上下文', undefined, { pollMs: 5, directFallbackMs: 10, timeoutMs: 80 }),
+    true
+  );
+  assert.deepEqual(directEnv.selectedMentions, ['compact']);
+  assert.equal(directEnv.nodes.some(n => n.type === 'mention' && n.name === 'compact'), true);
+  assert.equal(directEnv.getJoinedText(), '前缀 [mention:/compact] 收口上下文');
+
+  const unknownEnv = createLexicalMockEnv();
+  assert.equal(
+    await insertPromptIntoComposer(unknownEnv.card, '/nonexistent 继续', undefined, { pollMs: 10, timeoutMs: 40, directFallbackMs: 20 }),
+    true
+  );
+  assert.deepEqual(unknownEnv.selectedMentions, []);
+  assert.equal(unknownEnv.getJoinedText(), '/nonexistent 继续');
+});
+
+test('createComposerSkillWidget guards handoff insertion across route change and syncs closed-widget settings', async () => {
+  const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
+  const dom = createWidgetTestDom('/c/conv-origin');
+  let widget = null;
+  try {
+    let insertedText = '';
+    const card = document.querySelector('.surface-composer-card');
+    const origCardQuery = card.querySelector.bind(card);
+    card.querySelector = sel => {
+      if (String(sel).includes('data-lexical-editor')) {
+        return {
+          get textContent() { return insertedText; },
+          focus() {},
+          __lexicalEditor: {
+            getEditorState() {
+              return { _nodeMap: new Map([['root', { selectEnd: () => ({ insertText(t) { insertedText += t; } }) }]]) };
+            },
+            update(fn) { fn(); }
+          }
+        };
+      }
+      return origCardQuery(sel);
+    };
+
+    let resolveDraft = null;
+    const statusActions = [];
+
+    widget = createComposerSkillWidget({
+      bundleHash: 'v-sync-route',
+      bridgeCall(raw) {
+        const req = JSON.parse(raw);
+        statusActions.push(req.action);
+        if (req.action === 'predict.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
+            ok: true,
+            hasTranscript: true,
+            readyForAutoPredict: false,
+            transcriptSignature: 'sig-1',
+            settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: false, autoContextAdvice: false },
+            cachedPrediction: null
+          }));
+        } else if (req.action === 'context.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
+            ok: true,
+            hasTranscript: true,
+            transcriptSignature: 'sig-1',
+            readyForAutoEvaluate: false,
+            autoContextAdvice: false,
+            gate: { shouldAutoEvaluate: false, triggers: [], metrics: { formattedTokens: '160k', userTurns: 14 } },
+            cachedAdvice: {
+              conversationId: 'conv-origin',
+              transcriptSignature: 'sig-1',
+              action: 'handoff',
+              timing: 'now',
+              confidence: 0.9,
+              reason: '建议交接',
+              shouldSurface: true,
+              updatedAt: '2026-12-09T02:00:00.000Z'
+            }
+          }));
+        } else if (req.action === 'context.handoff.draft') {
+          resolveDraft = () => widget.resolveBridge(req.id, {
+            ok: true,
+            draft: {
+              sourceConversationId: 'conv-origin',
+              title: '旧会话标题',
+              prompt: '旧会话交接内容'
+            }
+          });
+        }
+      }
+    });
+
+    await new Promise(r => setTimeout(r, 15));
+    statusActions.length = 0;
+
+    // 1. Enabling automation settings from Control Page triggers status sync even when popover is closed
+    widget.syncPredictSettings({ autoPredict: true, autoContextAdvice: true });
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(statusActions.includes('predict.status'));
+    assert.ok(statusActions.includes('context.status'));
+
+    // 2. Navigating to another conversation before context.handoff.draft resolves drops stale insertion
+    document.querySelector('.agy-sg-trigger').click();
+    await new Promise(r => setTimeout(r, 15));
+    const pop = document.getElementById('agy-skill-guide-popover');
+    pop.querySelector('[data-sg-context-handoff="true"]').click();
+    assert.ok(resolveDraft);
+
+    globalThis.location.pathname = '/c/conv-other';
+    resolveDraft();
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(insertedText, '');
   } finally {
     dom.restore(widget);
   }

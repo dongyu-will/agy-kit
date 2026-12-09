@@ -214,6 +214,10 @@ test('settings store and resolveChannelConfig support auto fallback, masking, pr
     const initPub = store.getPublic(agyEnv);
     assert.equal(initPub.effectiveChannel, 'antigravity');
     assert.equal(initPub.effectiveModel, 'flash_lite');
+    assert.equal(initPub.handoffAntigravityModel, 'flash');
+    assert.equal(initPub.handoffApiModel, '');
+    assert.equal(initPub.effectiveHandoffChannel, 'antigravity');
+    assert.equal(initPub.effectiveHandoffModel, 'flash');
     assert.equal(initPub.hasApiKey, false);
     assert.equal(initPub.autoContextAdvice, false);
 
@@ -222,18 +226,74 @@ test('settings store and resolveChannelConfig support auto fallback, masking, pr
     assert.equal(updated1.apiKeyMask, 'sk-t...7890');
     assert.equal('apiKey' in updated1, false);
     assert.equal(updated1.effectiveChannel, 'openai');
+    assert.equal(updated1.effectiveModel, 'gpt-4o-mini');
+    assert.equal(updated1.effectiveHandoffChannel, 'openai');
+    assert.equal(updated1.effectiveHandoffModel, 'gpt-4o');
 
-    const updated2 = store.update({ autoPredict: true, autoContextAdvice: true }, agyEnv);
+    const updated2 = store.update({
+      autoPredict: true,
+      autoContextAdvice: true,
+      handoffAntigravityModel: 'pro',
+      handoffApiModel: 'gpt-4.1'
+    }, agyEnv);
     assert.equal(updated2.hasApiKey, true);
     assert.equal(updated2.autoPredict, true);
     assert.equal(updated2.autoContextAdvice, true);
+    assert.equal(updated2.handoffAntigravityModel, 'pro');
+    assert.equal(updated2.handoffApiModel, 'gpt-4.1');
+    assert.equal(updated2.effectiveHandoffModel, 'gpt-4.1');
 
-    const cleared = store.update({ clearApiKey: true }, agyEnv);
+    // Invalid handoffAntigravityModel is ignored; keeping previously saved 'pro'
+    const ignoredInvalid = store.update({ handoffAntigravityModel: 'flash_lite' }, agyEnv);
+    assert.equal(ignoredInvalid.handoffAntigravityModel, 'pro');
+
+    const cleared = store.update({ clearApiKey: true, handoffApiModel: '' }, agyEnv);
     assert.equal(cleared.hasApiKey, false);
     assert.equal(cleared.effectiveChannel, 'antigravity');
+    assert.equal(cleared.effectiveModel, 'flash_lite');
+    assert.equal(cleared.effectiveHandoffChannel, 'antigravity');
+    assert.equal(cleared.effectiveHandoffModel, 'pro');
+
+    // Task-based resolveChannelConfig checks across antigravity, gemini, openai
+    assert.equal(resolveChannelConfig({ provider: 'antigravity' }, agyEnv).model, 'flash_lite');
+    assert.equal(resolveChannelConfig({ provider: 'antigravity' }, agyEnv, { task: 'handoff' }).model, 'flash');
+    assert.equal(
+      resolveChannelConfig({ provider: 'antigravity', handoffAntigravityModel: 'flash_lite' }, agyEnv, { task: 'handoff' }).model,
+      'flash'
+    );
+    assert.equal(
+      resolveChannelConfig({ provider: 'antigravity', handoffAntigravityModel: 'pro' }, agyEnv, { task: 'handoff' }).model,
+      'pro'
+    );
 
     const envGemini = resolveChannelConfig({ provider: 'auto' }, { GEMINI_API_KEY: 'AIza-test', ...agyEnv });
     assert.equal(envGemini.channel, 'gemini');
+    assert.equal(envGemini.model, 'gemini-2.5-flash-lite');
+    assert.equal(
+      resolveChannelConfig({ provider: 'gemini' }, { GEMINI_API_KEY: 'AIza-test' }, { task: 'handoff' }).model,
+      'gemini-2.5-flash'
+    );
+    assert.equal(
+      resolveChannelConfig({ provider: 'gemini', apiModel: 'gemini-custom' }, { GEMINI_API_KEY: 'AIza-test' }, { task: 'handoff' }).model,
+      'gemini-custom'
+    );
+    assert.equal(
+      resolveChannelConfig({ provider: 'gemini', apiModel: 'gemini-custom', handoffApiModel: 'gemini-2.5-pro' }, { GEMINI_API_KEY: 'AIza-test' }, { task: 'handoff' }).model,
+      'gemini-2.5-pro'
+    );
+
+    assert.equal(
+      resolveChannelConfig({ provider: 'openai' }, { OPENAI_API_KEY: 'sk-test' }, { task: 'handoff' }).model,
+      'gpt-4o'
+    );
+    assert.equal(
+      resolveChannelConfig({ provider: 'openai', apiModel: 'gpt-4o-custom' }, { OPENAI_API_KEY: 'sk-test' }, { task: 'handoff' }).model,
+      'gpt-4o-custom'
+    );
+    assert.equal(
+      resolveChannelConfig({ provider: 'openai', apiModel: 'gpt-4o-custom', handoffApiModel: 'gpt-4.1' }, { OPENAI_API_KEY: 'sk-test' }, { task: 'handoff' }).model,
+      'gpt-4.1'
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -294,6 +354,59 @@ test('callAntigravityModel archives, polls, reads temp transcript, and always de
     ]);
     assert.equal(calls[1].body.annotations.archived, true);
     assert.equal(calls[4].body.conversationId, 'temp-conv-1');
+
+    // Also passes through 'pro' to CreateConversation and waits across retries for matching step_index in transcript_full.jsonl
+    const truncatedFetch = async (url, init) => {
+      const method = url.split('/').pop();
+      const body = JSON.parse(init.body);
+      calls.push({ method, body });
+      if (method === 'CreateConversation') {
+        const tempDir = join(root, 'brain', 'temp-conv-2', '.system_generated', 'logs');
+        mkdirSync(tempDir, { recursive: true });
+        writeFileSync(join(tempDir, 'transcript.jsonl'), `${JSON.stringify({
+          step_index: 2,
+          type: 'PLANNER_RESPONSE',
+          truncated_fields: ['content'],
+          content: '{"title":"截断'
+        })}\n`, 'utf8');
+        // Seed transcript_full.jsonl with a mismatched step_index first to verify retry ignores stale step
+        writeFileSync(join(tempDir, 'transcript_full.jsonl'), `${JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          content: '{"wrong":"step"}'
+        })}\n`, 'utf8');
+        setTimeout(() => {
+          writeFileSync(join(tempDir, 'transcript_full.jsonl'), `${JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            content: '{"wrong":"step"}'
+          })}\n${JSON.stringify({
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            content: '{"title":"完整交接标题","prompt":"完整交接 Prompt 内容"}'
+          })}\n`, 'utf8');
+        }, 30);
+        return { ok: true, json: async () => ({ conversation: { id: 'temp-conv-2' } }) };
+      }
+      if (method === 'UpdateConversation' || method === 'DeleteConversation') {
+        return { ok: true, json: async () => ({}) };
+      }
+      if (method === 'GetConversation') {
+        return { ok: true, json: async () => ({ state: { runState: 'RUN_STATE_IDLE' } }) };
+      }
+      throw new Error(`Unexpected method: ${method}`);
+    };
+    const fullReply = await callAntigravityModel('handoff please', {
+      env,
+      appDataDir: root,
+      model: 'pro',
+      fetchImpl: truncatedFetch,
+      pollIntervalMs: 5,
+      timeoutMs: 1000
+    });
+    assert.equal(calls[5].method, 'CreateConversation');
+    assert.equal(calls[5].body.model, 'pro');
+    assert.equal(fullReply, '{"title":"完整交接标题","prompt":"完整交接 Prompt 内容"}');
 
     const failCalls = [];
     const mockFetchFail = async (url) => {
@@ -430,6 +543,29 @@ test('createSkillPredictor caches by transcript signature and deduplicates concu
     const r3 = await predictor.predict({ conversationId: convId, mergedItems: items, force: false });
     assert.equal(llmCalls, 1);
     assert.equal(r3.fromCache, true);
+
+    // invokeModel routes task='handoff' to handoff tier while default stays lightweight
+    const requestedUrls = [];
+    const routedPredictor = createSkillPredictor({
+      dataDir: join(root, 'data-routed'),
+      appDataDir: root,
+      env: { GEMINI_API_KEY: 'AIza-mock' },
+      fetchImpl: async url => {
+        requestedUrls.push(url);
+        return {
+          ok: true,
+          json: async () => ({
+            candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }]
+          })
+        };
+      }
+    });
+    const defRes = await routedPredictor.invokeModel('hello');
+    const handoffRes = await routedPredictor.invokeModel('hello', { task: 'handoff' });
+    assert.equal(defRes.model, 'gemini-2.5-flash-lite');
+    assert.equal(handoffRes.model, 'gemini-2.5-flash');
+    assert.match(requestedUrls[0], /gemini-2\.5-flash-lite:generateContent/);
+    assert.match(requestedUrls[1], /gemini-2\.5-flash:generateContent/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
