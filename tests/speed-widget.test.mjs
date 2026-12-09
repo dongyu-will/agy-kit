@@ -280,7 +280,17 @@ test('createSpeedStatsWidget mounts after skill button, renders popover, switche
             medianToolMs: 900,
             status: params.range === '7d' ? 'slow' : 'fast',
             statusLabel: params.range === '7d' ? '偏慢' : '流畅',
-            diagnosis: params.range === '7d' ? '检测到 2 次异常重试' : '有效速度 52.4 tok/s，单步中位 11.2s'
+            diagnosis: params.range === '7d' ? '检测到 2 次异常重试' : '有效速度 52.4 tok/s，单步中位 11.2s',
+            contextAlert: params.scope === 'current'
+              ? {
+                  scope: 'current',
+                  level: 'warn',
+                  tokens: 260000,
+                  formattedTokens: '260k',
+                  threshold: 200000,
+                  message: '当前会话上下文已达 260k，建议执行 /compact 或新开会话以降低首字等待'
+                }
+              : null
           },
           buckets: [
             { key: 'b1', label: '15:00', llmCount: 4, medianLatencyMs: 10000, effectiveTps: 54.0, errorCount: 0 },
@@ -323,13 +333,27 @@ test('createSpeedStatsWidget mounts after skill button, renders popover, switche
     assert.match(popAfter.textContent, /41\.5 tok\/s/);
     assert.doesNotMatch(popAfter.textContent, /99\.9 tok\/s/);
 
+    // Switch to current conversation with high context -> shows /compact banner & trigger tooltip hint
+    popAfter.querySelector('[data-sp-filter="current"]').click();
+    await new Promise(r => setTimeout(r, 15));
+    const popCur = body.querySelector('#agy-speed-stats-popover');
+    const ctxBanner = popCur.querySelector('[data-sp-context-alert="true"]');
+    assert.ok(ctxBanner);
+    assert.match(ctxBanner.textContent, /260k.*\/compact/);
+    assert.match(trigger.getAttribute('aria-label'), /当前上下文 260k（建议 \/compact）/);
+
+    // Switch back to 7d for bucket hover test
+    popCur.querySelector('[data-sp-filter="7d"]').click();
+    await new Promise(r => setTimeout(r, 15));
+    const pop7d = body.querySelector('#agy-speed-stats-popover');
+
     // Hover bucket readout
-    const bucketCol = popAfter.querySelector('[data-sp-bucket="b2"]');
+    const bucketCol = pop7d.querySelector('[data-sp-bucket="b2"]');
     bucketCol.dispatchEvent({ type: 'mouseenter' });
-    assert.match(popAfter.querySelector('.agy-sp-readout').textContent, /16:00：4 步/);
+    assert.match(pop7d.querySelector('.agy-sp-readout').textContent, /16:00：4 步/);
 
     // Toggle metric to latency
-    popAfter.querySelector('[data-sp-metric="latency"]').click();
+    pop7d.querySelector('[data-sp-metric="latency"]').click();
     assert.ok(body.querySelector('[data-sp-metric="latency"]').classList.contains('is-active'));
 
     // Click footer link -> closes popover & opens control page speed section
@@ -344,6 +368,86 @@ test('createSpeedStatsWidget mounts after skill button, renders popover, switche
   } finally {
     speedWidget?.dispose({ preserveHotState: false });
     skillWidget?.dispose({ preserveHotState: false });
+    Object.assign(globalThis, saved);
+  }
+});
+
+test('createSpeedStatsWidget renders contextAlert in tooltip and popover even when llmCount is 0', async () => {
+  const saved = {
+    document: globalThis.document,
+    window: globalThis.window,
+    location: globalThis.location,
+    getComputedStyle: globalThis.getComputedStyle,
+    MutationObserver: globalThis.MutationObserver
+  };
+
+  let speedWidget = null;
+  try {
+    const { root, head, body, MockEl } = makeMockDom();
+    const card = new MockEl('div');
+    card.className = 'surface-composer-card';
+    const toolbar = new MockEl('div');
+    toolbar._display = 'flex';
+    const modelBtn = new MockEl('button');
+    modelBtn.setAttribute('data-testid', 'model-selector-trigger');
+    toolbar.appendChild(modelBtn);
+    card.appendChild(toolbar);
+    body.appendChild(card);
+
+    globalThis.document = {
+      documentElement: root,
+      head,
+      body,
+      visibilityState: 'visible',
+      createElement: t => new MockEl(t),
+      createElementNS: (_ns, t) => new MockEl(t),
+      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
+      querySelectorAll: s => body.querySelectorAll(s),
+      querySelector: s => body.querySelector(s),
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    globalThis.window = { innerWidth: 1280, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
+    globalThis.location = { pathname: '/c/conv-empty-today' };
+    globalThis.getComputedStyle = el => ({ display: el._display || 'block' });
+    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+    speedWidget = createSpeedStatsWidget({
+      version: '0.1.0',
+      bundleHash: 'h-empty',
+      callBridge: async () => ({
+        ok: true,
+        summary: {
+          llmCount: 0,
+          diagnosis: '所选时间范围内暂无模型运行记录',
+          contextAlert: {
+            scope: 'current',
+            level: 'warn',
+            tokens: 245000,
+            formattedTokens: '245k',
+            message: '当前会话上下文已达 245k，建议执行 /compact 或新开会话以降低首字等待'
+          }
+        },
+        buckets: [],
+        models: []
+      })
+    });
+
+    await new Promise(r => setTimeout(r, 15));
+    const trigger = toolbar.querySelector('.agy-sp-trigger');
+    assert.ok(trigger);
+    assert.match(trigger.getAttribute('aria-label'), /当前上下文 245k（建议 \/compact）/);
+
+    trigger.click();
+    await new Promise(r => setTimeout(r, 15));
+    const pop = body.querySelector('#agy-speed-stats-popover');
+    assert.ok(pop);
+    const ctxBanner = pop.querySelector('[data-sp-context-alert="true"]');
+    assert.ok(ctxBanner);
+    assert.match(ctxBanner.textContent, /245k.*\/compact/);
+    assert.ok(pop.querySelector('.agy-sp-empty'));
+  } finally {
+    speedWidget?.dispose({ preserveHotState: false });
     Object.assign(globalThis, saved);
   }
 });

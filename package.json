@@ -1,6 +1,6 @@
 {
   "name": "agy-kit",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Zero-dependency Antigravity plugin unifying Agy Shell UI enhancements and Skill Copilot composer widget.",
   "private": true,
   "type": "module",
@@ -19,7 +19,7 @@
   ],
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "check": "node --check sidecars/kit/main.mjs && node --check scripts/sync-guides.mjs",
+    "check": "node scripts/check.mjs",
     "launch": "bash scripts/launch-antigravity.sh",
     "sync-guides": "node scripts/sync-guides.mjs",
     "install-plugin": "bash scripts/install.sh",

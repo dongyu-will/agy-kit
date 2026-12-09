@@ -339,6 +339,7 @@ test('repeated sidebar rail sync in collapsed mode avoids redundant root style a
 
   const railCss = doc.querySelector('style[data-agy-sidebar-rail-style]')?.textContent || '';
   assert.match(railCss, /\[role="navigation"\] > :first-child[\s\S]*app-region:\s*no-drag\s*!important/);
+  assert.match(railCss, /:is\(span\.truncate,\s*kbd,\s*\.agy-sidebar-shortcut-hint\)/);
 
   rail.dispose();
 });

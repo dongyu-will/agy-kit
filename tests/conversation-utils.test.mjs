@@ -45,6 +45,61 @@ test('decodeProtoFields parses nested varints/bytes and tolerates truncated or m
   assert.equal(decodeProtoFields(new Uint8Array([])).size, 0);
 });
 
+test('decodeProtoFields safely handles malformed, overlong, BigInt, fixed-width, and non-Uint8Array byte streams', () => {
+  // Non-Uint8Array inputs return empty Map without throwing
+  for (const invalid of [null, undefined, 'abc', [0x08, 0x01], new ArrayBuffer(4)]) {
+    assert.equal(decodeProtoFields(invalid).size, 0);
+  }
+
+  // Zero field number stops cleanly
+  assert.equal(decodeProtoFields(new Uint8Array([0x00, 0x08, 0x01])).size, 0);
+  assert.equal(decodeProtoFields(new Uint8Array([0x02, 0x01, 0x41])).size, 0);
+
+  // Overlong varint (>10 continuation bytes) for tag or value stops cleanly
+  const overlongVarint = new Uint8Array([0x08, ...Array(12).fill(0x80), 0x01]);
+  assert.equal(decodeProtoFields(overlongVarint).size, 0);
+  assert.equal(decodeProtoFields(new Uint8Array([...Array(12).fill(0x80), 0x01])).size, 0);
+
+  // >53-bit varint: preserved as BigInt for wire 0 value, stops cleanly for tag/length
+  const bigVal = encodeProtoFieldVarint(1, (1n << 60n) + 7n);
+  const bigDecoded = decodeProtoFields(new Uint8Array(bigVal));
+  assert.equal(bigDecoded.get(1)[0], (1n << 60n) + 7n);
+
+  const hugeTag = Buffer.concat([encodeVarint((1n << 56n) | 0n), encodeVarint(1)]);
+  assert.equal(decodeProtoFields(new Uint8Array(hugeTag)).size, 0);
+
+  const hugeLen = Buffer.concat([encodeVarint((1 << 3) | 2), encodeVarint(1n << 56n), Buffer.from([1, 2, 3])]);
+  assert.equal(decodeProtoFields(new Uint8Array(hugeLen)).size, 0);
+
+  // Unsupported wire types (3, 4, 6, 7) stop cleanly while keeping earlier valid fields
+  const validPrefix = encodeProtoFieldVarint(1, 42);
+  for (const wire of [3, 4, 6, 7]) {
+    const buf = Buffer.concat([validPrefix, Buffer.from([(2 << 3) | wire, 0x01, 0x10, 0x01])]);
+    const decoded = decodeProtoFields(new Uint8Array(buf));
+    assert.deepEqual(decoded.get(1), [42]);
+    assert.equal(decoded.has(2), false);
+  }
+
+  // Truncated fixed64 (wire 1) & fixed32 (wire 5) stop cleanly, while valid ones advance offset
+  assert.equal(decodeProtoFields(new Uint8Array([0x09, 1, 2, 3])).size, 0);
+  assert.equal(decodeProtoFields(new Uint8Array([0x0d, 1, 2])).size, 0);
+  const fixedThenVarint = Buffer.concat([
+    Buffer.from([(1 << 3) | 1, 1, 2, 3, 4, 5, 6, 7, 8]),
+    Buffer.from([(2 << 3) | 5, 1, 2, 3, 4]),
+    encodeProtoFieldVarint(3, 99)
+  ]);
+  const afterFixed = decodeProtoFields(new Uint8Array(fixedThenVarint));
+  assert.deepEqual(afterFixed.get(3), [99]);
+
+  // Truncated wire-0 value after valid tag preserves prior fields
+  const truncatedTail = Buffer.concat([validPrefix, Buffer.from([0x10])]);
+  assert.deepEqual(decodeProtoFields(new Uint8Array(truncatedTail)).get(1), [42]);
+
+  // Arbitrary binary noise never throws
+  assert.doesNotThrow(() => decodeProtoFields(new Uint8Array(Array(64).fill(0xff))));
+  assert.doesNotThrow(() => decodeProtoFields(Uint8Array.from({ length: 64 }, (_, i) => (i * 73) & 0xff)));
+});
+
 test('normalizeModelSlug and formatModelLabel normalize and format model names', () => {
   assert.equal(normalizeModelSlug('Claude 4.5 Sonnet'), 'claude-sonnet-4-5');
   assert.equal(normalizeModelSlug('Gemini 4 Neon (High)'), 'gemini-4-neon-high');

@@ -20,6 +20,8 @@ test('plugin, package, and sidecar JSON manifests are valid and consistent', () 
   assert.equal(sidecar.command, 'node');
   assert.deepEqual(sidecar.args, ['main.mjs']);
   assert.equal(sidecar.display_name, 'Agy Kit');
+  assert.match(sidecar.description, /无活跃对话工作区/);
+  assert.match(sidecar.description, /运行速度统计/);
 });
 
 test('settings store persists, sanitizes, and notifies subscribers', () => {
@@ -113,6 +115,8 @@ test('cdp-host target filters and buildInjectedSource produce valid deterministi
   assert.equal(built1.bundleHash, built2.bundleHash);
   assert.match(built1.bundleHash, /^[0-9a-f]{16}$/);
   assert.doesNotThrow(() => new Function(built1.source));
+  assert.doesNotThrow(() => new vm.Script(built1.source, { filename: 'injected-bundle.js' }));
+  assert.doesNotMatch(built1.source, /^[ \t]*(?:import|export)\s+/m);
 });
 
 function createMinimalFakeDom() {
@@ -375,6 +379,9 @@ test('web-ui enforces token auth, handles settings, reinject, relaunch, and erro
     assert.match(html, /输入框运行速度统计/);
     assert.match(html, /运行速度统计/);
     assert.match(html, /id="speed-card"/);
+    assert.doesNotMatch(html, /\bctx-/);
+    assert.match(html, /\.sp-head\b/);
+    assert.match(html, /\.sp-detail-item\b/);
     assert.match(html, /btn-check-update/);
     assert.match(html, /btn-apply-update/);
     assert.doesNotMatch(html, /data-main-tab/);
@@ -550,6 +557,187 @@ test('web-ui update endpoints preserve fresh action response over cached state.u
     assert.equal(applyJson.update.reason, 'busy');
     assert.equal(applyJson.update.message, 'busy');
   } finally {
+    if (close) await close();
+  }
+});
+
+test('web-ui inline script renders speed errors with categoryLabel and .sp-* classes', async () => {
+  let close = null;
+  const intervals = new Set();
+  const timeouts = new Set();
+  try {
+    close = await startSidecarWebUi({
+      port: 0,
+      version: '0.1.0',
+      getState: () => ({
+        settings: { ...DEFAULT_SETTINGS },
+        health: { connected: true, connectionState: 'connected', windowCount: 1 },
+        launch: { canRelaunch: true }
+      }),
+      onSpeedStats: async () => ({
+        ok: true,
+        summary: {
+          llmCount: 2,
+          toolCount: 1,
+          errorCount: 2,
+          conversationCount: 1,
+          medianLatencyMs: 8000,
+          p90LatencyMs: 9000,
+          medianTtftMs: 2500,
+          effectiveTps: 50,
+          streamTps: 80,
+          medianToolMs: 400,
+          cacheHitRatio: 80,
+          status: 'degraded',
+          statusLabel: '异常偏多',
+          diagnosis: '检测到 2 次 API 异常'
+        },
+        buckets: [{ key: '16:00', label: '16:00', llmCount: 2, medianLatencyMs: 8000, effectiveTps: 50, errorCount: 2 }],
+        models: [{ modelKey: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', llmCount: 2, medianLatencyMs: 8000, effectiveTps: 50 }],
+        recentErrors: [
+          { at: 1796632000000, conversationId: 'conv-1', conversationTitle: 'Test Chat', category: 'network', categoryLabel: '链路断连', message: 'API error: EOF' },
+          { at: 1796631900000, conversationId: 'conv-2', conversationTitle: 'Fallback Chat', message: 'unexpected error' }
+        ],
+        slowestSteps: []
+      })
+    });
+
+    const htmlRes = await fetch(`${close.origin}/`);
+    const html = await htmlRes.text();
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch);
+
+    const makeEl = tag => {
+      const attrs = new Map();
+      const children = [];
+      let className = '';
+      const classSet = new Set();
+      const syncClass = v => {
+        className = String(v || '');
+        classSet.clear();
+        for (const c of className.split(/\s+/).filter(Boolean)) classSet.add(c);
+      };
+      const el = {
+        tagName: tag.toUpperCase(),
+        style: {},
+        children,
+        parentNode: null,
+        open: false,
+        checked: false,
+        disabled: false,
+        _text: '',
+        get className() { return className; },
+        set className(v) { syncClass(v); },
+        get textContent() {
+          return children.length ? children.map(c => c.textContent).join('') : el._text;
+        },
+        set textContent(v) {
+          children.length = 0;
+          el._text = String(v ?? '');
+        },
+        classList: {
+          add(...names) { for (const n of names) if (n) classSet.add(n); className = [...classSet].join(' '); },
+          remove(...names) { for (const n of names) classSet.delete(n); className = [...classSet].join(' '); },
+          toggle(n, force) {
+            const on = force === undefined ? !classSet.has(n) : Boolean(force);
+            if (on) classSet.add(n); else classSet.delete(n);
+            className = [...classSet].join(' ');
+            return on;
+          },
+          contains(n) { return classSet.has(n); }
+        },
+        setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'class') syncClass(v); },
+        getAttribute(k) { return k === 'class' ? className : (attrs.get(k) ?? null); },
+        appendChild(c) { c.parentNode = el; children.push(c); return c; },
+        addEventListener() {},
+        querySelectorAll(sel) {
+          const out = [];
+          const walk = node => {
+            for (const c of node.children) {
+              if (
+                (sel.startsWith('.') && c.classList.contains(sel.slice(1))) ||
+                (sel === 'details' && c.tagName === 'DETAILS') ||
+                (sel === 'button' && c.tagName === 'BUTTON')
+              ) {
+                out.push(c);
+              }
+              walk(c);
+            }
+          };
+          walk(el);
+          return out;
+        },
+        querySelector(sel) { return el.querySelectorAll(sel)[0] || null; }
+      };
+      return el;
+    };
+
+    const ids = new Map();
+    for (const id of [
+      'status-badge', 'dot', 'statusText', 'diag-disclosure', 'diag-meta', 'diag',
+      'recovery-card', 'recovery-desc', 'btn-relaunch', 'manual-cmd', 'btn-copy-cmd',
+      'feature-list', 'opt-enabled', 'opt-rail', 'opt-empty-workspaces', 'opt-topbar',
+      'opt-browser-toolbar', 'opt-skill-copilot', 'opt-speed-stats', 'state-rail',
+      'state-empty-workspaces', 'state-topbar', 'state-browser-toolbar', 'state-skill-copilot',
+      'state-speed-stats', 'btn-reinject', 'btn-check-update', 'btn-apply-update',
+      'update-info', 'msg', 'sp-status', 'sp-body', 'sp-refresh', 'sp-range-seg'
+    ]) {
+      ids.set(id, makeEl('div'));
+    }
+
+    const spBody = ids.get('sp-body');
+    const doc = {
+      body: makeEl('body'),
+      createElement: makeEl,
+      getElementById: id => ids.get(id) || null,
+      addEventListener() {}
+    };
+    const sandbox = {
+      document: doc,
+      URLSearchParams,
+      navigator: {},
+      fetch: (url, init) => fetch(new URL(url, close.origin).toString(), init),
+      setTimeout(fn, ms) {
+        const id = setTimeout(fn, ms);
+        timeouts.add(id);
+        return id;
+      },
+      clearTimeout(id) {
+        timeouts.delete(id);
+        clearTimeout(id);
+      },
+      setInterval(fn, ms) {
+        const id = setInterval(fn, ms);
+        intervals.add(id);
+        return id;
+      },
+      clearInterval(id) {
+        intervals.delete(id);
+        clearInterval(id);
+      },
+      location: { search: '' },
+      console
+    };
+    sandbox.window = sandbox;
+
+    vm.runInNewContext(scriptMatch[1], sandbox);
+
+    for (let i = 0; i < 40; i += 1) {
+      if (spBody.querySelector('.sp-details')) break;
+      await new Promise(r => setTimeout(r, 15));
+    }
+
+    assert.ok(spBody.querySelector('.sp-kpi'));
+    assert.ok(spBody.querySelector('.sp-details'));
+    assert.ok(spBody.querySelector('.sp-detail-item'));
+    assert.equal(spBody.querySelector('.ctx-details'), null);
+    assert.equal(spBody.querySelector('.ctx-detail-item'), null);
+    const detailNames = spBody.querySelectorAll('.sp-detail-name').map(n => n.textContent);
+    assert.ok(detailNames.includes('[链路断连] Test Chat: API error: EOF'));
+    assert.ok(detailNames.includes('[异常] Fallback Chat: unexpected error'));
+  } finally {
+    for (const id of intervals) clearInterval(id);
+    for (const id of timeouts) clearTimeout(id);
     if (close) await close();
   }
 });

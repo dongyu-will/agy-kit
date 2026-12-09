@@ -332,7 +332,15 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
               cacheHitRatio: 88.5,
               status: 'slow',
               statusLabel: '偏慢',
-              diagnosis: '检测到 1 次 API 断流或异常重试；本地工具中位 900ms'
+              diagnosis: '检测到 1 次 API 断流或异常重试；本地工具中位 900ms',
+              contextAlert: {
+                scope: 'current',
+                level: 'warn',
+                tokens: 245000,
+                formattedTokens: '245k',
+                threshold: 200000,
+                message: '当前会话上下文已达 245k，建议执行 /compact 或新开会话以降低首字等待'
+              }
             },
             buckets: [
               { key: '2026-12-07 15:00', label: '15:00', llmCount: 3, medianLatencyMs: 10000, effectiveTps: 52.1, medianTtftMs: 4000, errorCount: 0 },
@@ -342,7 +350,8 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
               { modelKey: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', llmCount: 6, medianLatencyMs: 12000, p90LatencyMs: 24000, effectiveTps: 48.2 }
             ],
             recentErrors: [
-              { at: 1796632000000, conversationId: 'conv-1', conversationTitle: 'Test Chat', message: 'API error: EOF' }
+              { at: 1796632000000, conversationId: 'conv-1', conversationTitle: 'Test Chat', category: 'network', categoryLabel: '链路断连', message: 'API error: EOF' },
+              { at: 1796631900000, conversationId: 'conv-2', conversationTitle: 'Other Chat', message: 'unknown failure' }
             ],
             slowestSteps: [
               { at: 1796632000000, conversationId: 'conv-1', conversationTitle: 'Test Chat', modelLabel: 'Gemini 4 Neon (High)', totalMs: 28000, ttftMs: 8000, out: 900 }
@@ -380,10 +389,16 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
     await new Promise(r => setTimeout(r, 15));
     assert.equal(page.querySelector('[data-testid="agy-kit-page-context-card"]'), null);
     assert.equal(page.querySelector('#agy-cp-opt-contextMeter'), null);
+    assert.ok(page.querySelector('#agy-cp-opt-keepEmptyWorkspaces'));
     const speedCard = page.querySelector('[data-testid="agy-kit-page-speed-card"]');
     assert.ok(speedCard);
+    const ctxAlert = speedCard.querySelector('[data-cp-context-alert="true"]');
+    assert.ok(ctxAlert);
+    assert.match(ctxAlert.textContent, /245k.*\/compact/);
     assert.match(speedCard.textContent, /48\.2 tok\/s/);
     assert.match(speedCard.textContent, /Gemini 4 Neon/);
+    assert.match(speedCard.textContent, /\[链路断连\] Test Chat: API error: EOF/);
+    assert.match(speedCard.textContent, /\[异常\] Other Chat: unknown failure/);
     assert.ok(page.querySelector('#agy-cp-opt-speedStats'));
 
     // Switch speed filter to 7d and current conversation, and toggle metric
@@ -573,6 +588,55 @@ test('createControlPageWidget mounts inside inner list container directly after 
     assert.equal(navItems.children.length, 1);
     assert.equal(innerList.children.length, 3);
     assert.equal(innerList.children[2].getAttribute('data-agy-control-nav'), 'true');
+  } finally {
+    widget?.dispose({ preserveHotState: false });
+    Object.assign(globalThis, saved);
+  }
+});
+
+test('createControlPageWidget falls back to v2.39 automations button when links are absent', () => {
+  const saved = {
+    document: globalThis.document,
+    location: globalThis.location,
+    MutationObserver: globalThis.MutationObserver
+  };
+
+  let widget = null;
+  try {
+    const { root, head, body, MockEl } = makeMockDom();
+    const navItems = new MockEl('div');
+    navItems.setAttribute('data-testid', 'sidebar-navigation-items');
+    const autoBtn = new MockEl('button');
+    autoBtn.setAttribute('data-testid', 'automations-button');
+    const trailingBtn = new MockEl('button');
+    trailingBtn.setAttribute('data-testid', 'trailing-button');
+    navItems.appendChild(autoBtn);
+    navItems.appendChild(trailingBtn);
+    body.appendChild(navItems);
+
+    globalThis.document = {
+      documentElement: root,
+      head,
+      body,
+      visibilityState: 'visible',
+      createElement: t => new MockEl(t),
+      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
+      querySelectorAll: s => body.querySelectorAll(s),
+      querySelector: s => body.querySelector(s),
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    globalThis.location = { pathname: '/' };
+    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+    widget = createControlPageWidget({
+      version: '0.1.0',
+      bundleHash: 'hash-v239',
+      callBridge: async () => ({ ok: true })
+    });
+
+    assert.equal(navItems.children.length, 3);
+    assert.equal(navItems.children[1].getAttribute('data-agy-control-nav'), 'true');
   } finally {
     widget?.dispose({ preserveHotState: false });
     Object.assign(globalThis, saved);

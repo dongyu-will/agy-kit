@@ -5,9 +5,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  classifySpeedError,
   createSpeedStatsStore,
   extractConversationSpeedFromDb,
   extractConversationSpeedFromTranscript,
+  formatContextTokens,
   formatSpeedDuration,
   formatSpeedTps,
   summarizeSpeedSamples
@@ -340,4 +342,310 @@ test('createSpeedStatsStore handles caching, WAL invalidation, titles DB, and cu
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('classifySpeedError distinguishes server capacity errors from network disconnects', () => {
+  assert.deepEqual(
+    classifySpeedError('API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-neon-high'),
+    { category: 'server', label: '服务端繁忙' }
+  );
+  assert.deepEqual(
+    classifySpeedError('API error: HTTP 429 RESOURCE_EXHAUSTED'),
+    { category: 'server', label: '服务端繁忙' }
+  );
+  assert.deepEqual(
+    classifySpeedError('API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF'),
+    { category: 'network', label: '链路断连' }
+  );
+  assert.deepEqual(
+    classifySpeedError('API error (attempt 1): request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": EOF2\'7baf479b-55ad-4b12-ad4a-4235bbe1cbbc-57'),
+    { category: 'network', label: '链路断连' }
+  );
+  assert.deepEqual(
+    classifySpeedError('read tcp 198.18.0.1:53313->198.18.0.48:443: read: connection reset by peer'),
+    { category: 'network', label: '链路断连' }
+  );
+  assert.deepEqual(
+    classifySpeedError('net/http: TLS handshake timeout'),
+    { category: 'network', label: '链路断连' }
+  );
+  assert.deepEqual(
+    classifySpeedError('unexpected unknown failure'),
+    { category: 'other', label: '其他异常' }
+  );
+});
+
+test('summarizeSpeedSamples breaks down errors and avoids false drops on model switches', () => {
+  const nowMs = new Date(2026, 11, 7, 16, 30, 0).getTime();
+  const earlierAt = nowMs - 2 * 60 * 60 * 1000;
+  const recentAt = nowMs - 15 * 60 * 1000;
+
+  const mkStep = (at, modelKey, modelLabel, out, totalMs, ttftMs = 5000) => ({
+    at,
+    totalMs,
+    ttftMs,
+    streamMs: Math.max(1000, totalMs - ttftMs),
+    out,
+    inp: 1000,
+    cache: 9000,
+    think: 100,
+    modelKey,
+    modelLabel,
+    stepIdx: 1,
+    conversationId: 'c1'
+  });
+
+  // 1. Mixed errors + model switch (no earlier Neon steps)
+  const switchRes = summarizeSpeedSamples({
+    llm: [
+      ...Array.from({ length: 8 }, (_, i) => mkStep(earlierAt + i * 1000, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen (High)', 1000, 10000)),
+      ...Array.from({ length: 5 }, (_, i) => mkStep(recentAt + i * 1000, 'gemini-4-neon-high', 'Gemini 4 Neon (High)', 500, 10000))
+    ],
+    errors: [
+      { at: recentAt + 1000, message: 'API error (attempt 1): Post "...": EOF', conversationId: 'c1' },
+      { at: recentAt + 2000, message: 'API error (attempt 2): read tcp 198.18.0.1:1234->198.18.0.48:443: EOF', conversationId: 'c1' },
+      { at: recentAt + 3000, message: 'transport error (Unavailable, HTTP 503): No capacity available', conversationId: 'c1' }
+    ],
+    titlesById: new Map([['c1', 'Chat']]),
+    range: 'today',
+    scope: 'all',
+    nowMs
+  });
+
+  assert.deepEqual(switchRes.summary.errorBreakdown, { network: 2, server: 1, other: 0 });
+  assert.match(switchRes.summary.diagnosis, /检测到 3 次 API 异常（链路断连 2 · 服务端繁忙 1）/);
+  assert.doesNotMatch(switchRes.summary.diagnosis, /下降/);
+  assert.match(switchRes.summary.diagnosis, /近 1 小时主力模型切换为 Gemini 4 Neon \(High\)/);
+  assert.equal(switchRes.recentErrors[0].category, 'server');
+  assert.equal(switchRes.recentErrors[0].categoryLabel, '服务端繁忙');
+  assert.equal(switchRes.recentErrors[1].category, 'network');
+  assert.equal(switchRes.recentErrors[1].categoryLabel, '链路断连');
+
+  // 2. Same-model drop with TTFT jump
+  const sameDropRes = summarizeSpeedSamples({
+    llm: [
+      ...Array.from({ length: 6 }, (_, i) => mkStep(earlierAt + i * 1000, 'gemini-4-neon-high', 'Gemini 4 Neon (High)', 600, 10000, 5000)),
+      ...Array.from({ length: 4 }, (_, i) => mkStep(recentAt + i * 1000, 'gemini-4-neon-high', 'Gemini 4 Neon (High)', 400, 10000, 9000))
+    ],
+    range: 'today',
+    scope: 'all',
+    nowMs
+  });
+  assert.match(sameDropRes.summary.diagnosis, /近 1 小时 Gemini 4 Neon \(High\) 有效输出 40 tok\/s（同模型较此前 60 tok\/s 下降 33%，首字 \+4s）/);
+
+  // 3. Same-model stable despite mix shift
+  const mixShiftRes = summarizeSpeedSamples({
+    llm: [
+      ...Array.from({ length: 10 }, (_, i) => mkStep(earlierAt + i * 1000, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen (High)', 1000, 10000)),
+      ...Array.from({ length: 5 }, (_, i) => mkStep(earlierAt + 20000 + i * 1000, 'gemini-4-neon-high', 'Gemini 4 Neon (High)', 500, 10000)),
+      mkStep(recentAt, 'gemini-4-hydrogen-high', 'Gemini 4 Hydrogen (High)', 1000, 10000),
+      ...Array.from({ length: 6 }, (_, i) => mkStep(recentAt + 1000 + i * 1000, 'gemini-4-neon-high', 'Gemini 4 Neon (High)', 500, 10000))
+    ],
+    range: 'today',
+    scope: 'all',
+    nowMs
+  });
+  assert.doesNotMatch(mixShiftRes.summary.diagnosis, /下降/);
+  assert.doesNotMatch(mixShiftRes.summary.diagnosis, /切换为/);
+});
+
+test('formatContextTokens and contextAlert advise /compact on heavy conversations and ranges', () => {
+  assert.equal(formatContextTokens(0), '');
+  assert.equal(formatContextTokens(500), '500');
+  assert.equal(formatContextTokens(245400), '245k');
+  assert.equal(formatContextTokens(1250000), '1.3M');
+
+  const nowMs = new Date(2026, 11, 8, 14, 0, 0).getTime();
+  const mkPromptStep = (at, inp, cache) => ({
+    at,
+    totalMs: 10000,
+    ttftMs: 5000,
+    streamMs: 5000,
+    out: 400,
+    inp,
+    cache,
+    think: 100,
+    modelKey: 'gemini-4-hydrogen-high',
+    modelLabel: 'Gemini 4 Hydrogen (High)',
+    stepIdx: 1,
+    conversationId: 'c-ctx'
+  });
+
+  // 1. Current scope below 200k -> no alert
+  const lightCur = summarizeSpeedSamples({
+    llm: [mkPromptStep(nowMs - 5000, 10000, 150000)],
+    range: 'all',
+    scope: 'current',
+    nowMs
+  });
+  assert.equal(lightCur.summary.contextAlert, null);
+
+  // 2. Current scope >= 200k -> warn alert; >= 300k -> high alert
+  const warnCur = summarizeSpeedSamples({
+    llm: [mkPromptStep(nowMs - 5000, 5400, 240000)],
+    range: 'all',
+    scope: 'current',
+    nowMs
+  });
+  assert.equal(warnCur.summary.contextAlert?.scope, 'current');
+  assert.equal(warnCur.summary.contextAlert?.level, 'warn');
+  assert.equal(warnCur.summary.contextAlert?.formattedTokens, '245k');
+  assert.match(warnCur.summary.contextAlert?.message || '', /\/compact/);
+
+  const highCur = summarizeSpeedSamples({
+    llm: [mkPromptStep(nowMs - 5000, 10000, 340000)],
+    range: 'all',
+    scope: 'current',
+    nowMs
+  });
+  assert.equal(highCur.summary.contextAlert?.level, 'high');
+  assert.equal(highCur.summary.contextAlert?.formattedTokens, '350k');
+
+  // 3. All scope with no heavy active conversation, >= 25% steps >= 200k (min 3) -> range alert
+  const rangeHeavy = summarizeSpeedSamples({
+    llm: [
+      mkPromptStep(nowMs - 40000, 5000, 210000),
+      mkPromptStep(nowMs - 30000, 5000, 220000),
+      mkPromptStep(nowMs - 20000, 5000, 260000),
+      mkPromptStep(nowMs - 10000, 5000, 50000)
+    ],
+    range: 'today',
+    scope: 'all',
+    nowMs
+  });
+  assert.equal(rangeHeavy.summary.contextAlert?.scope, 'all');
+  assert.match(rangeHeavy.summary.contextAlert?.message || '', /≥200k.*\/compact/);
+
+  // 4. Store integration: scope='all' with heavy active conversationId surfaces current conversation alert
+  const root = mkdtempSync(join(tmpdir(), 'agy-speed-ctx-'));
+  const dataDir = join(root, 'data');
+  const appDataDir = join(root, 'app');
+  const convDir = join(appDataDir, 'conversations');
+  mkdirSync(convDir, { recursive: true });
+  try {
+    createConvDb(join(convDir, 'conv-heavy.db'), {
+      genMeta: [{ modelId: 1532, slug: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (High)' }],
+      steps: [{
+        idx: 1,
+        stepType: 15,
+        createdMs: nowMs - 60000,
+        firstTokenMs: nowMs - 50000,
+        genDoneMs: nowMs - 40000,
+        completedMs: nowMs - 40000,
+        modelId: 1532,
+        usage: { modelId: 1532, inp: 10000, cache: 250000, out: 500 }
+      }]
+    });
+    const store = createSpeedStatsStore(dataDir, { appDataDir, now: () => nowMs });
+    const stats = store.getStats({ range: 'today', scope: 'all', conversationId: 'conv-heavy' });
+    assert.equal(stats.summary.contextAlert?.scope, 'current');
+    assert.equal(stats.summary.contextAlert?.formattedTokens, '260k');
+
+    // 5. Updating/compacting an already-cached active conversation clears stale alert even in scope='all' + range='today'
+    const yesterdayMs = nowMs - 36 * 60 * 60 * 1000;
+    const oldDbPath = join(convDir, 'conv-compacted.db');
+    createConvDb(oldDbPath, {
+      genMeta: [{ modelId: 1532, slug: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (High)' }],
+      steps: [{
+        idx: 1,
+        stepType: 15,
+        createdMs: yesterdayMs - 10000,
+        firstTokenMs: yesterdayMs - 5000,
+        genDoneMs: yesterdayMs,
+        completedMs: yesterdayMs,
+        modelId: 1532,
+        usage: { modelId: 1532, inp: 10000, cache: 250000, out: 500 }
+      }]
+    });
+    const yDate = new Date(yesterdayMs);
+    utimesSync(oldDbPath, yDate, yDate);
+
+    const beforeCompact = store.getStats({ range: 'today', scope: 'all', conversationId: 'conv-compacted' });
+    assert.equal(beforeCompact.summary.contextAlert?.scope, 'current');
+    assert.equal(beforeCompact.summary.contextAlert?.formattedTokens, '260k');
+
+    // Rewrite DB with compacted prompt tokens while keeping mtime in yesterday (before today's cutoffMs)
+    rmSync(oldDbPath, { force: true });
+    createConvDb(oldDbPath, {
+      genMeta: [{ modelId: 1532, slug: 'gemini-4-hydrogen', label: 'Gemini 4 Hydrogen (High)' }],
+      steps: [{
+        idx: 1,
+        stepType: 15,
+        createdMs: yesterdayMs - 10000,
+        firstTokenMs: yesterdayMs - 5000,
+        genDoneMs: yesterdayMs,
+        completedMs: yesterdayMs,
+        modelId: 1532,
+        usage: { modelId: 1532, inp: 10000, cache: 40000, out: 500 }
+      }]
+    });
+    const yDate2 = new Date(yesterdayMs + 60000);
+    utimesSync(oldDbPath, yDate2, yDate2);
+    const afterCompact = store.getStats({ range: 'today', scope: 'all', conversationId: 'conv-compacted' });
+    assert.equal(afterCompact.summary.contextAlert, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('codex review fixes: URL stripping in error classification, unknown model exclusion, and suppressCurrentContextAlert', () => {
+  assert.deepEqual(classifySpeedError('Post https://api.internal/v1: EOF'), {
+    category: 'network',
+    label: '链路断连'
+  });
+
+  const nowMs = Date.UTC(2026, 11, 7, 16, 0, 0);
+  const mkUnknown = (at, out, totalMs) => ({
+    at,
+    totalMs,
+    ttftMs: 1000,
+    streamMs: totalMs - 1000,
+    out,
+    inp: 1000,
+    cache: 5000,
+    think: 0,
+    modelKey: 'unknown',
+    modelLabel: '未知模型',
+    stepIdx: 1,
+    conversationId: 'c-unk'
+  });
+
+  const unkTrend = summarizeSpeedSamples({
+    llm: [
+      mkUnknown(nowMs - 4 * 3600000, 1000, 10000),
+      mkUnknown(nowMs - 3.9 * 3600000, 1000, 10000),
+      mkUnknown(nowMs - 3.8 * 3600000, 1000, 10000),
+      mkUnknown(nowMs - 3.7 * 3600000, 1000, 10000),
+      mkUnknown(nowMs - 3.6 * 3600000, 1000, 10000),
+      mkUnknown(nowMs - 300000, 200, 10000),
+      mkUnknown(nowMs - 200000, 200, 10000),
+      mkUnknown(nowMs - 100000, 200, 10000)
+    ],
+    range: 'today',
+    scope: 'all',
+    nowMs
+  });
+  assert.doesNotMatch(unkTrend.summary.diagnosis, /同模型/);
+
+  const suppressed = summarizeSpeedSamples({
+    llm: [{
+      at: nowMs - 5000,
+      totalMs: 5000,
+      ttftMs: 1000,
+      streamMs: 4000,
+      out: 200,
+      inp: 10000,
+      cache: 250000,
+      think: 0,
+      modelKey: 'gemini-4-neon-high',
+      modelLabel: 'Gemini 4 Neon (High)',
+      stepIdx: 1,
+      conversationId: 'c-sup'
+    }],
+    range: 'all',
+    scope: 'current',
+    nowMs,
+    suppressCurrentContextAlert: true
+  });
+  assert.equal(suppressed.summary.contextAlert, null);
 });

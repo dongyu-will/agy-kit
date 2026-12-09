@@ -558,3 +558,70 @@ test('createKeepEmptyWorkspaces mounts, interacts with router/storage/deleteProj
   assert.equal(listEl.querySelector('[data-agy-empty-workspaces="true"]'), null);
   assert.equal(doc.querySelector('style[data-agy-empty-workspaces-style="true"]'), null);
 });
+
+test('createKeepEmptyWorkspaces adapts to v2.39 plugins section and collapsed section headers', () => {
+  const doc = createMockDoc();
+  const nav = doc.createElement('div');
+  nav.setAttribute('role', 'navigation');
+  const listEl = doc.createElement('div');
+  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  nav.appendChild(listEl);
+  doc.body.appendChild(nav);
+
+  const storageMap = new Map([
+    ['projectsGroupBy', 'project'],
+    ['projectsFolderSortBy', 'last_user_prompt'],
+    ['projectsArchivedOnlyView', 'false'],
+    ['pinnedProjectIds', '[]'],
+    ['sidebar_collapsed_section_headers', '[]']
+  ]);
+
+  const listItems = [
+    { type: 'section-header', id: 'main-section-header', title: 'Projects', isCollapsed: false },
+    { type: 'header', id: 'header-p-active', label: 'active-ws' },
+    { type: 'section-header', id: 'section-plugins', sectionId: 'plugins', title: 'Plugins', isCollapsed: true }
+  ];
+
+  const core = {
+    storageService: { get: k => storageMap.get(k) },
+    projectManagementService: {
+      projectsStateProvider: {
+        getState: () => [
+          { project: { id: 'p-active', name: 'active-ws', archived: false, sidecar: false, coordinator: false, backendType: 0 } },
+          { project: { id: 'p-empty', name: 'empty-ws', archived: false, sidecar: false, coordinator: false, backendType: 0 } }
+        ]
+      },
+      projectListStateProvider: {
+        getState: () => ({ projectIds: ['p-active', 'p-empty'] })
+      }
+    }
+  };
+
+  const store = {
+    getState: () => ({
+      sidebarProjects: { projects: [] },
+      trajectorySummaries: { indexes: { topLevel: {} }, summaries: {} }
+    })
+  };
+
+  listEl.__reactFiber$v239 = {
+    memoizedProps: { items: listItems, onToggleCollapseSection() {} },
+    return: { memoizedProps: { value: { core, store } } }
+  };
+
+  const widget = createKeepEmptyWorkspaces(doc, { enabled: () => true });
+  widget.sync();
+
+  assert.equal(widget.mode, 'active');
+  assert.equal(widget.status().count, 1);
+  const toggle = listEl.querySelector('[data-testid="agy-ew-section-toggle"]');
+  assert.ok(toggle);
+  assert.match(toggle.textContent, /空工作区 \(1\)/);
+
+  storageMap.set('sidebar_collapsed_section_headers', '["main-section-header"]');
+  widget.sync();
+  assert.equal(widget.mode, 'idle');
+  assert.equal(listEl.querySelector('[data-agy-empty-workspaces="true"]'), null);
+
+  widget.dispose();
+});
