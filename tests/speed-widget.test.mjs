@@ -314,6 +314,10 @@ test('createSpeedStatsWidget mounts after skill button, renders popover, switche
     assert.ok(trigger.classList.contains('status-fast'));
     assert.match(trigger.getAttribute('aria-label'), /52\.4 tok\/s/);
 
+    const styleCss = head.querySelector('#agy-speed-stats-style')?.textContent || '';
+    assert.match(styleCss, /\.agy-sp-body\s*\{[\s\S]*?overflow-x:\s*hidden;/);
+    assert.match(styleCss, /html\.overlay-scrollbars\s+#agy-speed-stats-popover\s+\.agy-sp-body\s*\{[\s\S]*?scrollbar-width:\s*none;/);
+
     // Open popover
     trigger.click();
     await new Promise(r => setTimeout(r, 15));
