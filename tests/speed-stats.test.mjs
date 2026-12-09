@@ -418,6 +418,8 @@ test('summarizeSpeedSamples breaks down errors and avoids false drops on model s
   assert.match(switchRes.summary.diagnosis, /近 1 小时主力模型切换为 Gemini 4 Neon \(High\)/);
   assert.equal(switchRes.recentErrors[0].category, 'server');
   assert.equal(switchRes.recentErrors[0].categoryLabel, '服务端繁忙');
+  assert.equal(switchRes.summary.latestModelKey, 'gemini-4-neon-high');
+  assert.equal(switchRes.summary.latestModelLabel, 'Gemini 4 Neon (High)');
   assert.equal(switchRes.recentErrors[1].category, 'network');
   assert.equal(switchRes.recentErrors[1].categoryLabel, '链路断连');
 
