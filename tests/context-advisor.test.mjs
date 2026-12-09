@@ -11,11 +11,13 @@ import {
   CONTEXT_EVAL_TURNS_THRESHOLD,
   createContextAdviceCacheStore,
   createContextAdvisor,
+  evaluateContextFastPath,
   evaluateContextGate,
   parseContextEvaluationResponse,
   parseHandoffDraftResponse,
   resolveModelContextProfile
 } from '../lib/context-advisor.mjs';
+import { createRunHistoryStore } from '../lib/run-history.mjs';
 
 function makeTranscriptLines(turns = 1, { compactAtTurn = -1, errorCount = 0 } = {}) {
   const lines = [];
@@ -207,9 +209,10 @@ test('resolveModelContextProfile & evaluateContextGate calibrate thresholds by F
 test('buildContextEvaluationPrompt & parseContextEvaluationResponse parse, clamp, and gate surfacing', () => {
   const prompt = buildContextEvaluationPrompt(
     {
+      workspaces: [{ path: '/repo', name: 'repo' }],
       firstUserMessage: '重构鉴权模块',
       userMessages: ['加上 refresh token 单测'],
-      assistantReplies: ['所有单测已通过。'],
+      assistantReplies: ['已在 [auth.mjs](file:///repo/auth.mjs#L1-L20) 完成并跑通单测。'],
       modifiedFiles: ['/repo/auth.mjs'],
       commands: ['npm test'],
       usedSlashCommands: ['compact'],
@@ -243,6 +246,9 @@ test('buildContextEvaluationPrompt & parseContextEvaluationResponse parse, clamp
   assert.match(prompt, /"modelTier":"pro"/);
   assert.match(prompt, /"toolNoiseRatio":82/);
   assert.match(prompt, /"compactCount":2/);
+  assert.doesNotMatch(prompt, /file:\/\/\/repo/);
+  assert.match(prompt, /"modifiedFiles":\["auth\.mjs"\]/);
+  assert.match(prompt, /已在 auth\.mjs 完成并跑通单测/);
 
   const compactRes = parseContextEvaluationResponse(
     '```json\n{"action":"compact","timing":"now","confidence":0.88,"reason":"鉴权单测已全绿，历史调试日志较多","compactFocus":"保留 auth.mjs 接口契约与待办 UI 联调","handoffHint":"should be cleared"}\n```'
@@ -311,7 +317,7 @@ test('buildHandoffDraftPrompt & parseHandoffDraftResponse support JSON and plain
   assert.match(parsedText.prompt, /继续完善上下文评估器的前端提示卡片/);
 });
 
-test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup, and draftHandoff', async () => {
+test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup, draftHandoff, and createHandoff', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-ctx-advisor-'));
   try {
     const convId = 'conv-ctx-1';
@@ -322,15 +328,34 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     let invokeCalls = 0;
     const invokeCallsMeta = [];
     let resolvePending = null;
-    const fetchImpl = async url => {
+    let resolveHandoffPending = null;
+    let holdHandoff = false;
+    const createdPayloads = [];
+    let createSeq = 0;
+    const fetchImpl = async (url, init) => {
+      const body = JSON.parse(init?.body || '{}');
       if (url.endsWith('/GetConversation')) {
         return {
           ok: true,
           async json() {
             return {
               state: { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-09T02:00:00Z' },
-              metadata: { projectId: 'proj-ctx-9', parentConversationId: '' }
+              metadata: {
+                projectId: 'proj-ctx-9',
+                environmentId: 'env-ctx-2',
+                parentConversationId: ''
+              }
             };
+          }
+        };
+      }
+      if (url.endsWith('/CreateConversation')) {
+        createdPayloads.push(body);
+        createSeq += 1;
+        return {
+          ok: true,
+          async json() {
+            return { conversation: { id: `conv-new-handoff-${createSeq}` } };
           }
         };
       }
@@ -345,7 +370,7 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
         invokeCalls += 1;
         invokeCallsMeta.push(opts);
         if (promptText.includes('跨会话任务交接编辑')) {
-          return {
+          const payload = {
             rawResponse: JSON.stringify({
               title: '继续完成前端交接 UI',
               prompt: '**当前目标**\n补齐前端预览并跑全量测试。'
@@ -353,6 +378,12 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
             channel: 'antigravity',
             model: 'flash'
           };
+          if (holdHandoff) {
+            return new Promise(resolve => {
+              resolveHandoffPending = () => resolve(payload);
+            });
+          }
+          return payload;
         }
         return new Promise(resolve => {
           resolvePending = resolve;
@@ -361,11 +392,13 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     };
 
     let currentTokens = 50000;
+    let currentModelKey = 'gemini-4-neon-high';
     const fakeSpeedStats = {
       getStats() {
         return {
           summary: {
             latestPromptTokens: currentTokens,
+            latestModelKey: currentModelKey,
             medianTtftMs: 1800,
             cacheHitRatio: 85,
             llmCount: 5,
@@ -379,6 +412,7 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     const advisor = createContextAdvisor({
       predictor: fakePredictor,
       speedStatsStore: fakeSpeedStats,
+      runHistoryStore: createRunHistoryStore(join(root, 'data')),
       dataDir: join(root, 'data'),
       appDataDir: root,
       env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:19999', ANTIGRAVITY_CSRF_TOKEN: 'csrf-tok' },
@@ -392,7 +426,7 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     assert.equal(skippedRes.reason, 'gate_not_triggered');
     assert.equal(invokeCalls, 0);
 
-    // 2. Raise tokens above 120k -> status reflects triggered gate, concurrent manual calls deduplicate
+    // 2. Raise tokens above 160k (Pro-tier threshold) -> status reflects triggered gate, concurrent manual calls deduplicate
     currentTokens = 165000;
     const status = await advisor.getStatus({ conversationId: convId });
     assert.equal(status.autoContextAdvice, true);
@@ -429,13 +463,13 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     const cacheStore = createContextAdviceCacheStore(join(root, 'data'));
     assert.equal(cacheStore.get(convId)?.action, 'handoff');
 
-    // 4. draftHandoff works without GetConversation and returns parsed draft
+    // 4. draftHandoff still works and returns parsed draft
     const draft = await advisor.draftHandoff({
       conversationId: convId,
       workspaces: [{ name: 'agy-kit', path: '/tmp/ws' }]
     });
     assert.equal(invokeCalls, 2);
-    assert.equal(invokeCallsMeta[0].task, 'default');
+    assert.equal(invokeCallsMeta[0].task, 'context_eval');
     assert.equal(invokeCallsMeta[1].task, 'handoff');
     assert.equal(invokeCallsMeta[1].timeoutMs, 60000);
     assert.deepEqual(draft, {
@@ -446,8 +480,207 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
       channel: 'antigravity',
       model: 'flash'
     });
-    assert.equal('projectId' in draft, false);
-    assert.equal('createHandoff' in advisor, false);
+
+    // 5. createHandoff deduplicates concurrent calls, preserves projectId/environmentId, and inherits Pro tier
+    holdHandoff = true;
+    const h1 = advisor.createHandoff({
+      conversationId: convId,
+      workspaces: [{ name: 'agy-kit', path: '/tmp/ws' }]
+    });
+    const h2 = advisor.createHandoff({
+      conversationId: convId,
+      workspaces: [{ name: 'agy-kit', path: '/tmp/ws' }]
+    });
+    for (let i = 0; i < 10 && !resolveHandoffPending; i += 1) {
+      await new Promise(r => setTimeout(r, 5));
+    }
+    assert.equal(invokeCalls, 3);
+    assert.ok(resolveHandoffPending);
+    resolveHandoffPending();
+    holdHandoff = false;
+    const [createdPro, createdProDup] = await Promise.all([h1, h2]);
+    assert.deepEqual(createdPro, createdProDup);
+    assert.equal(createdPayloads.length, 1);
+    assert.equal(createdPro.conversationId, 'conv-new-handoff-1');
+    assert.equal(createdPro.url, '/c/conv-new-handoff-1');
+    assert.equal(createdPro.projectId, 'proj-ctx-9');
+    assert.equal(createdPro.environmentId, 'env-ctx-2');
+    assert.equal(createdPro.model, 'pro');
+    assert.deepEqual(createdPayloads[0], {
+      title: '继续完成前端交接 UI',
+      tags: ['agy-handoff'],
+      projectId: 'proj-ctx-9',
+      environmentId: 'env-ctx-2',
+      model: 'pro',
+      prompt: [{ text: '**当前目标**\n补齐前端预览并跑全量测试。' }]
+    });
+
+    // 6. Flash-tier source inherits 'flash'; unknown model omits 'model'
+    currentModelKey = 'gemini-3.6-flash';
+    const createdFlash = await advisor.createHandoff({ conversationId: convId });
+    assert.equal(createdFlash.model, 'flash');
+    assert.equal(createdPayloads[1].model, 'flash');
+
+    currentModelKey = '';
+    const createdDefault = await advisor.createHandoff({ conversationId: convId });
+    assert.equal(createdDefault.model, '');
+    assert.equal('model' in createdPayloads[2], false);
+
+    // Run history records context_eval and handoff runs (excluding cached/skipped calls)
+    const advisorHistory = createRunHistoryStore(join(root, 'data')).query();
+    assert.equal(advisorHistory.summary.byKind.context_eval, 1);
+    assert.equal(advisorHistory.summary.byKind.handoff, 3);
+
+    // 7. Fails closed before invoking model when GetConversation fails or LS creds are missing
+    let failInvokeCalls = 0;
+    const failPredictor = {
+      getSettings() { return {}; },
+      async invokeModel() {
+        failInvokeCalls += 1;
+        throw new Error('should not be called');
+      }
+    };
+    const failGetAdvisor = createContextAdvisor({
+      predictor: failPredictor,
+      speedStatsStore: fakeSpeedStats,
+      dataDir: join(root, 'data-fail-get'),
+      appDataDir: root,
+      env: { ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:19999', ANTIGRAVITY_CSRF_TOKEN: 'csrf-tok' },
+      fetchImpl: async () => { throw new Error('network down'); }
+    });
+    await assert.rejects(
+      () => failGetAdvisor.createHandoff({ conversationId: convId }),
+      /无法确认原会话所属项目工作区/
+    );
+    assert.equal(failInvokeCalls, 0);
+
+    const noCredsAdvisor = createContextAdvisor({
+      predictor: failPredictor,
+      speedStatsStore: fakeSpeedStats,
+      dataDir: join(root, 'data-no-creds'),
+      appDataDir: root,
+      env: {}
+    });
+    await assert.rejects(
+      () => noCredsAdvisor.createHandoff({ conversationId: convId }),
+      /缺少 Antigravity 本地服务凭据/
+    );
+    assert.equal(failInvokeCalls, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('evaluateContextFastPath and advisor.evaluate resolve clearly healthy and critical states locally without LLM', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-ctx-fastpath-'));
+  try {
+    const convId = 'conv-fastpath';
+    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(join(logsDir, 'transcript.jsonl'), makeTranscriptLines(2), 'utf8');
+
+    let invokeCalls = 0;
+    let currentTokens = 50000;
+    const fakePredictor = {
+      getSettings() { return { autoContextAdvice: true }; },
+      async invokeModel() {
+        invokeCalls += 1;
+        throw new Error('should not invoke LLM on fast-path');
+      }
+    };
+    const fakeSpeedStats = {
+      getStats() {
+        return {
+          summary: {
+            latestPromptTokens: currentTokens,
+            latestModelKey: 'gemini-4-neon-high',
+            medianTtftMs: 1800,
+            cacheHitRatio: 85,
+            llmCount: 5,
+            errorCount: 0,
+            status: 'fast'
+          }
+        };
+      }
+    };
+
+    const runHistoryStore = createRunHistoryStore(join(root, 'data'));
+    const advisor = createContextAdvisor({
+      predictor: fakePredictor,
+      speedStatsStore: fakeSpeedStats,
+      runHistoryStore,
+      dataDir: join(root, 'data'),
+      appDataDir: root,
+      idleSettleMs: 0
+    });
+
+    // 1. Healthy conversation -> instant local keep
+    const healthyRes = await advisor.evaluate({ conversationId: convId, force: true });
+    assert.equal(healthyRes.action, 'keep');
+    assert.equal(healthyRes.channel, 'local');
+    assert.equal(healthyRes.model, 'rule-fast-path');
+    assert.equal(healthyRes.fastPath, true);
+    assert.equal(healthyRes.shouldSurface, false);
+    assert.equal(invokeCalls, 0);
+
+    // 2. Critical conversation (>= 280k Pro criticalTokens) -> instant local handoff
+    currentTokens = 300000;
+    const criticalRes = await advisor.evaluate({ conversationId: convId, force: true });
+    assert.equal(criticalRes.action, 'handoff');
+    assert.equal(criticalRes.channel, 'local');
+    assert.equal(criticalRes.model, 'rule-fast-path');
+    assert.equal(criticalRes.fastPath, true);
+    assert.equal(criticalRes.shouldSurface, true);
+    assert.equal(invokeCalls, 0);
+
+    // Recorded in runHistoryStore
+    const hist = runHistoryStore.query({ kind: 'context_eval' });
+    assert.equal(hist.runs.length, 2);
+    assert.equal(hist.runs[0].model, 'rule-fast-path');
+
+    // 3. Repeated compaction (>=2 compacts + >=warnTokens) -> instant local handoff
+    const repeatedFast = evaluateContextFastPath({
+      digest: { modifiedFiles: ['/tmp/ws/lib/predictor.mjs'] },
+      gate: {
+        triggers: ['high_tokens', 'repeated_compact'],
+        triggerLabels: ['上下文达 180k（Pro 档线 160k）', '已压缩 2 次'],
+        metrics: {
+          promptTokens: 180000,
+          formattedTokens: '180k',
+          warnTokens: 160000,
+          criticalTokens: 280000,
+          turnsSinceLastCompact: 4,
+          compactCount: 2,
+          toolNoiseRatio: 40,
+          largeToolOutputCount: 1,
+          recentErrorCount: 0
+        }
+      }
+    });
+    assert.equal(repeatedFast?.action, 'handoff');
+    assert.equal(repeatedFast?.shouldSurface, true);
+    assert.match(repeatedFast?.handoffHint || '', /predictor\.mjs/);
+
+    // 4. Middle zone (165k Pro tokens, 0 compacts) -> null (falls back to LLM)
+    const middleFast = evaluateContextFastPath({
+      digest: {},
+      gate: {
+        triggers: ['high_tokens'],
+        triggerLabels: ['上下文达 165k（Pro 档线 160k）'],
+        metrics: {
+          promptTokens: 165000,
+          formattedTokens: '165k',
+          warnTokens: 160000,
+          criticalTokens: 280000,
+          turnsSinceLastCompact: 2,
+          compactCount: 0,
+          toolNoiseRatio: 50,
+          largeToolOutputCount: 1,
+          recentErrorCount: 0
+        }
+      }
+    });
+    assert.equal(middleFast, null);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

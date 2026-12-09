@@ -293,8 +293,7 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
       keepEmptyWorkspaces: true,
       topBarUnifiedTabs: true,
       browserToolbar: true,
-      skillCopilot: true,
-      speedStats: true
+      skillCopilot: true
     };
     const bridgeCalls = [];
     const optionUpdates = [];
@@ -320,8 +319,7 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
                 keepEmptyWorkspaces: 'active',
                 topBarUnifiedTabs: 'conversation',
                 browserToolbar: 'mounted',
-                skillCopilot: 'mounted',
-                speedStats: 'mounted'
+                skillCopilot: 'mounted'
               }
             },
             launch: { canRelaunch: true },
@@ -423,7 +421,7 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
     assert.equal(page.querySelector('[data-testid="agy-kit-page-context-card"]'), null);
     assert.equal(page.querySelector('#agy-cp-opt-contextMeter'), null);
     assert.ok(page.querySelector('#agy-cp-opt-keepEmptyWorkspaces'));
-    assert.ok(page.querySelector('#agy-cp-opt-speedStats'));
+    assert.equal(page.querySelector('#agy-cp-opt-speedStats'), null);
 
     // Toggle a feature switch calls kit.settings.set and notifies parent
     const railToggle = page.querySelector('#agy-cp-opt-sidebarHoverRail');
@@ -459,9 +457,9 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
     await new Promise(r => setTimeout(r, 15));
     assert.ok(bridgeCalls.some(c => c.action === 'speed.stats' && c.params.scope === 'current'));
 
-    const metricLat = speedCard.querySelector('[data-cp-speed-metric="latency"]');
-    metricLat.click();
-    assert.ok(page.querySelector('[data-cp-speed-metric="latency"]').classList.contains('is-active'));
+    // Lightweight speed pane omits the interactive bar chart & metric toggle
+    assert.equal(speedCard.querySelector('[data-cp-speed-metric]'), null);
+    assert.equal(speedCard.querySelector('[data-cp-speed-bucket]'), null);
 
     // open({ section: 'speed' }) opens directly on the speed pane and resets scroll
     sheet.querySelector('[data-testid="agy-kit-page-close"]').click();
@@ -1465,6 +1463,186 @@ test('createControlPageWidget resets clearApiKeyFlag/relaunchConfirm, scopes gui
     await new Promise(r => setTimeout(r, 15));
     assert.equal(docState.activeElement?.getAttribute?.('data-cp-section'), 'skills');
     assert.notEqual(docState.activeElement, focusedOnOpen);
+  } finally {
+    widget?.dispose({ preserveHotState: false });
+    Object.assign(globalThis, saved);
+  }
+});
+
+test('createControlPageWidget history tab displays run metrics, adoption rate, details, filters, and clear action', async () => {
+  const saved = {
+    document: globalThis.document,
+    location: globalThis.location,
+    MutationObserver: globalThis.MutationObserver,
+    hot: globalThis.__agyControlPageHotState
+  };
+
+  let widget = null;
+  try {
+    const { root, head, body, MockEl } = makeMockDom();
+    const sheet = new MockEl('div');
+    sheet.className = 'agy-sheet';
+    body.appendChild(sheet);
+
+    globalThis.document = {
+      documentElement: root,
+      head,
+      body,
+      visibilityState: 'visible',
+      createElement: t => new MockEl(t),
+      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
+      querySelectorAll: s => body.querySelectorAll(s),
+      querySelector: s => body.querySelector(s),
+      addEventListener() {},
+      removeEventListener() {}
+    };
+    globalThis.location = { pathname: '/c/conv-hist-1' };
+    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+    const historyRequests = [];
+    let cleared = false;
+    let mockRuns = [
+      {
+        id: 'run_pred_1',
+        kind: 'predict',
+        trigger: 'auto',
+        status: 'ok',
+        at: new Date().toISOString(),
+        conversationId: 'conv-hist-1',
+        conversationTitle: '实现运行记录面板',
+        channel: 'antigravity',
+        model: 'flash_lite',
+        resolvedModelLabel: 'Gemini 2.5 Flash Lite',
+        durationMs: 1400,
+        promptChars: 600,
+        responseChars: 120,
+        inputTokens: 1200,
+        outputTokens: 140,
+        cachedTokens: 300,
+        thinkingTokens: 0,
+        totalTokens: 1340,
+        usageSource: 'exact',
+        summary: '推荐 界面审查',
+        detail: {
+          stage: '前端开发',
+          predictions: [{ id: 'global:better-ui', name: 'better-ui', displayTitle: '界面审查', confidence: 'high', reason: '刚改完样式' }]
+        },
+        adopted: { skillId: 'global:better-ui', skillName: '界面审查', at: new Date().toISOString() }
+      },
+      {
+        id: 'run_eval_1',
+        kind: 'context_eval',
+        trigger: 'manual',
+        status: 'ok',
+        at: new Date().toISOString(),
+        conversationId: 'conv-hist-2',
+        conversationTitle: '其他对话',
+        channel: 'gemini',
+        model: 'gemini-2.5-flash-lite',
+        durationMs: 900,
+        promptChars: 400,
+        responseChars: 90,
+        inputTokens: 400,
+        outputTokens: 60,
+        cachedTokens: 0,
+        thinkingTokens: 0,
+        totalTokens: 460,
+        usageSource: 'estimated',
+        summary: '建议压缩 · 调试日志较多',
+        detail: { action: 'compact', reason: '调试日志较多', triggers: ['上下文达 135k'] },
+        adopted: null
+      }
+    ];
+
+    widget = createControlPageWidget({
+      version: '0.1.0',
+      bundleHash: 'hist-cp-1',
+      callBridge: async (action, params) => {
+        if (action === 'kit.state') {
+          return { ok: true, settings: { enabled: true }, health: { connected: true, connectionState: 'connected', windowCount: 1 }, launch: {} };
+        }
+        if (action === 'predict.history.list') {
+          historyRequests.push(params);
+          const filtered = cleared
+            ? []
+            : mockRuns.filter(r => {
+                if (params.scope === 'current' && r.conversationId !== params.conversationId) return false;
+                if (params.kind !== 'all' && r.kind !== params.kind) return false;
+                return true;
+              });
+          const totalTokens = filtered.reduce((acc, r) => acc + r.totalTokens, 0);
+          const totalDurationMs = filtered.reduce((acc, r) => acc + r.durationMs, 0);
+          const predictWithHits = filtered.filter(r => r.kind === 'predict' && r.detail?.predictions?.length).length;
+          const predictAdopted = filtered.filter(r => r.kind === 'predict' && r.adopted).length;
+          return {
+            ok: true,
+            summary: {
+              totalRuns: filtered.length,
+              okRuns: filtered.length,
+              errorRuns: 0,
+              autoRuns: filtered.filter(r => r.trigger === 'auto').length,
+              manualRuns: filtered.filter(r => r.trigger === 'manual').length,
+              totalDurationMs,
+              avgDurationMs: filtered.length ? Math.round(totalDurationMs / filtered.length) : 0,
+              totalInputTokens: filtered.reduce((acc, r) => acc + r.inputTokens, 0),
+              totalOutputTokens: filtered.reduce((acc, r) => acc + r.outputTokens, 0),
+              totalCachedTokens: 300,
+              totalThinkingTokens: 0,
+              totalTokens,
+              exactTokenRuns: filtered.filter(r => r.usageSource === 'exact').length,
+              estimatedTokenRuns: filtered.filter(r => r.usageSource === 'estimated').length,
+              predictRuns: filtered.filter(r => r.kind === 'predict').length,
+              predictWithHits,
+              predictAdopted,
+              adoptionRate: predictWithHits ? Math.round((predictAdopted / predictWithHits) * 100) : null,
+              byKind: { predict: 1, context_eval: 1, handoff: 0, guides: 0 }
+            },
+            runs: filtered,
+            totalMatched: filtered.length,
+            totalStored: cleared ? 0 : mockRuns.length
+          };
+        }
+        if (action === 'predict.history.clear') {
+          cleared = true;
+          return { ok: true };
+        }
+        return { ok: true, items: [], stats: { pendingEnabled: 0 }, summary: { llmCount: 0 } };
+      }
+    });
+
+    widget.open({ section: 'history' });
+    await new Promise(r => setTimeout(r, 15));
+
+    const histCard = sheet.querySelector('[data-testid="agy-kit-page-history-card"]');
+    assert.ok(histCard);
+    assert.equal(sheet.querySelector('[data-cp-section="history"]').getAttribute('aria-selected'), 'true');
+    assert.deepEqual(
+      histCard.querySelectorAll('.agy-cp-history-kpis .agy-cp-kpi-val').map(el => el.textContent),
+      ['2', '1.8k', '1.1s', '100%']
+    );
+    const items = histCard.querySelectorAll('[data-cp-history-item="true"]');
+    assert.equal(items.length, 2);
+    assert.match(items[0].textContent, /已采纳 · 界面审查/);
+    assert.match(items[0].textContent, /精确统计/);
+    assert.match(items[1].textContent, /调试日志较多/);
+
+    // Filter by current conversation and predict kind
+    sheet.querySelector('[data-cp-history-scope="current"]').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(histCard.querySelectorAll('[data-cp-history-item="true"]').length, 1);
+    assert.equal(historyRequests.at(-1).scope, 'current');
+    assert.equal(historyRequests.at(-1).conversationId, 'conv-hist-1');
+
+    sheet.querySelector('[data-cp-history-kind="predict"]').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(historyRequests.at(-1).kind, 'predict');
+
+    // Clear history
+    sheet.querySelector('[data-cp-history-clear="true"]').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(cleared, true);
+    assert.equal(histCard.querySelectorAll('[data-cp-history-item="true"]').length, 0);
+    assert.match(histCard.textContent, /暂无运行记录/);
   } finally {
     widget?.dispose({ preserveHotState: false });
     Object.assign(globalThis, saved);

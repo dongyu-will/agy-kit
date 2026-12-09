@@ -44,8 +44,7 @@ test('settings store persists, sanitizes, and notifies subscribers', () => {
       keepEmptyWorkspaces: true,
       topBarUnifiedTabs: true,
       browserToolbar: true,
-      skillCopilot: true,
-      speedStats: true
+      skillCopilot: true
     });
     assert.equal(events.length, 1);
     assert.deepEqual(events[0], updated);
@@ -194,7 +193,7 @@ test('client-runtime boots in isolated global, updates options, and disposes cle
   const doc = createMinimalFakeDom();
   const { source, bundleHash } = buildInjectedSource({
     version: '0.1.0',
-    settingsObj: { enabled: true, sidebarHoverRail: true, keepEmptyWorkspaces: true, topBarUnifiedTabs: true, browserToolbar: true, skillCopilot: true, speedStats: true }
+    settingsObj: { enabled: true, sidebarHoverRail: true, keepEmptyWorkspaces: true, topBarUnifiedTabs: true, browserToolbar: true, skillCopilot: true }
   });
 
   const intervals = new Set();
@@ -239,7 +238,6 @@ test('client-runtime boots in isolated global, updates options, and disposes cle
       topBarUnifiedTabs: 'idle',
       browserToolbar: 'idle',
       skillCopilot: 'idle',
-      speedStats: 'idle',
       controlPage: 'idle'
     });
     assert.deepEqual({ ...sandbox.__agyKit.getOptions() }, {
@@ -248,21 +246,18 @@ test('client-runtime boots in isolated global, updates options, and disposes cle
       keepEmptyWorkspaces: true,
       topBarUnifiedTabs: true,
       browserToolbar: true,
-      skillCopilot: true,
-      speedStats: true
+      skillCopilot: true
     });
 
-    const updated = sandbox.__agyKit.setOptions({ sidebarHoverRail: false, keepEmptyWorkspaces: false, browserToolbar: false, skillCopilot: false, speedStats: false });
+    const updated = sandbox.__agyKit.setOptions({ sidebarHoverRail: false, keepEmptyWorkspaces: false, browserToolbar: false, skillCopilot: false });
     assert.equal(updated.sidebarHoverRail, false);
     assert.equal(updated.keepEmptyWorkspaces, false);
     assert.equal(updated.browserToolbar, false);
     assert.equal(updated.skillCopilot, false);
-    assert.equal(updated.speedStats, false);
     assert.equal(sandbox.__agyKit.getOptions().sidebarHoverRail, false);
     assert.equal(sandbox.__agyKit.getOptions().keepEmptyWorkspaces, false);
     assert.equal(sandbox.__agyKit.getOptions().browserToolbar, false);
     assert.equal(sandbox.__agyKit.getOptions().skillCopilot, false);
-    assert.equal(sandbox.__agyKit.getOptions().speedStats, false);
 
     sandbox.__agyKit.dispose();
     assert.equal(sandbox.__agyKit, undefined);
@@ -376,7 +371,8 @@ test('web-ui enforces token auth, handles settings, reinject, relaunch, and erro
     assert.match(html, /输入框 Skill Copilot 浮层/);
     assert.doesNotMatch(html, /id="context-card"/);
     assert.doesNotMatch(html, /opt-context-meter/);
-    assert.match(html, /输入框运行速度统计/);
+    assert.doesNotMatch(html, /输入框运行速度统计/);
+    assert.doesNotMatch(html, /opt-speed-stats/);
     assert.match(html, /运行速度统计/);
     assert.match(html, /id="speed-card"/);
     assert.doesNotMatch(html, /\bctx-/);
@@ -460,8 +456,7 @@ test('web-ui enforces token auth, handles settings, reinject, relaunch, and erro
       keepEmptyWorkspaces: true,
       topBarUnifiedTabs: true,
       browserToolbar: true,
-      skillCopilot: false,
-      speedStats: true
+      skillCopilot: false
     });
 
     const reinjectRes = await fetch(`${close.origin}/api/reinject`, {
@@ -677,9 +672,9 @@ test('web-ui inline script renders speed errors with categoryLabel and .sp-* cla
       'status-badge', 'dot', 'statusText', 'diag-disclosure', 'diag-meta', 'diag',
       'recovery-card', 'recovery-desc', 'btn-relaunch', 'manual-cmd', 'btn-copy-cmd',
       'feature-list', 'opt-enabled', 'opt-rail', 'opt-empty-workspaces', 'opt-topbar',
-      'opt-browser-toolbar', 'opt-skill-copilot', 'opt-speed-stats', 'state-rail',
+      'opt-browser-toolbar', 'opt-skill-copilot', 'state-rail',
       'state-empty-workspaces', 'state-topbar', 'state-browser-toolbar', 'state-skill-copilot',
-      'state-speed-stats', 'btn-reinject', 'btn-check-update', 'btn-apply-update',
+      'btn-reinject', 'btn-check-update', 'btn-apply-update',
       'update-info', 'msg', 'sp-status', 'sp-body', 'sp-refresh', 'sp-range-seg'
     ]) {
       ids.set(id, makeEl('div'));
@@ -746,7 +741,7 @@ test('client-runtime skips redundant sync on idle routeTimer ticks when conversa
   const doc = createMinimalFakeDom();
   const { source } = buildInjectedSource({
     version: '0.1.0',
-    settingsObj: { enabled: true, sidebarHoverRail: true, keepEmptyWorkspaces: true, topBarUnifiedTabs: true, browserToolbar: true, skillCopilot: true, speedStats: true }
+    settingsObj: { enabled: true, sidebarHoverRail: true, keepEmptyWorkspaces: true, topBarUnifiedTabs: true, browserToolbar: true, skillCopilot: true }
   });
   let queryCalls = 0;
   const origQuerySelector = doc.querySelector;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createGuideStore, defaultDataDir, migrateLegacySkillData, resolveCopilotRole } from '../lib/guide-store.mjs';
+import { createGuideStore, defaultDataDir, migrateLegacySkillData, resolveCopilotRole, resolveTaskWeight } from '../lib/guide-store.mjs';
 
 test('guide store persists, merges fresh/stale/missing states, removes entries, and reloads external edits', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-skill-guide-store-'));
@@ -220,5 +220,80 @@ test('migrateLegacySkillData copies agy-skill-guide files into agy-kit/skill-cop
     assert.deepEqual(secondRun, []);
   } finally {
     rmSync(appDataDir, { recursive: true, force: true });
+  }
+});
+
+test('resolveTaskWeight and mergeWithSkills preserve explicit/guide weights and infer legacy guide weights', () => {
+  assert.equal(
+    resolveTaskWeight({ name: 'pstack-interrogate', explicitTaskWeight: 'light' }, { taskWeight: 'heavy' }),
+    'light'
+  );
+  assert.equal(
+    resolveTaskWeight({ name: 'custom-tool', taskWeight: 'standard' }, { taskWeight: 'heavy' }),
+    'heavy'
+  );
+  assert.equal(
+    resolveTaskWeight({ name: 'custom-tool', taskWeight: 'light' }, {}),
+    'light'
+  );
+  // Legacy guide without stored taskWeight falls back to heuristic over guide summary/whenNotToUse
+  assert.equal(
+    resolveTaskWeight(
+      { name: 'custom-gate', taskWeight: 'standard' },
+      { summary: '针对跨模块大型迁移执行全面审计', whenNotToUse: '日常小修小补无需使用' }
+    ),
+    'heavy'
+  );
+
+  const dir = mkdtempSync(join(tmpdir(), 'agy-skill-weight-store-'));
+  try {
+    const store = createGuideStore(dir);
+    store.upsertMany({
+      'global:heavy-audit': {
+        hash: 'h_heavy',
+        title: '重型审计',
+        category: '开发与代码',
+        summary: '全面代码审计',
+        whenNotToUse: '仅改动一两行文案时不要使用',
+        taskWeight: 'heavy'
+      },
+      'global:legacy-heavy': {
+        hash: 'h_legacy',
+        title: '旧版重型卡片',
+        category: '开发与代码',
+        summary: '执行对抗性审查与连锁破坏排查',
+        whenNotToUse: '单文件小改动无需运行'
+      }
+    });
+
+    const merged = store.mergeWithSkills([
+      {
+        id: 'global:heavy-audit',
+        name: 'heavy-audit',
+        enabled: true,
+        triggerMode: 'manual',
+        copilotRole: 'action',
+        taskWeight: 'standard',
+        contentHash: 'h_heavy'
+      },
+      {
+        id: 'global:legacy-heavy',
+        name: 'legacy-heavy',
+        enabled: true,
+        triggerMode: 'both',
+        copilotRole: 'action',
+        taskWeight: 'standard',
+        contentHash: 'h_legacy'
+      }
+    ]);
+
+    const item1 = merged.items.find(i => i.id === 'global:heavy-audit');
+    const item2 = merged.items.find(i => i.id === 'global:legacy-heavy');
+    assert.equal(item1?.taskWeight, 'heavy');
+    assert.equal(item1?.displayWhenNotToUse, '仅改动一两行文案时不要使用');
+    assert.equal(item2?.taskWeight, 'heavy');
+    assert.equal(item2?.guideStatus, 'fresh');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

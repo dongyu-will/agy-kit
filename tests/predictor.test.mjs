@@ -10,13 +10,16 @@ import {
   callAntigravityModel,
   callGeminiApi,
   callOpenAiCompatibleApi,
+  compactPromptPaths,
   createPredictionCacheStore,
   createPredictorSettingsStore,
   createSkillPredictor,
   parseGeneratedGuidesResponse,
   parsePredictionResponse,
   readConversationDigest,
-  resolveChannelConfig
+  refinePredictions,
+  resolveChannelConfig,
+  stripMarkdownLinksForPrompt
 } from '../lib/predictor.mjs';
 
 test('readConversationDigest extracts USER_INPUT, double-quoted tool args, touched files, and used skills', () => {
@@ -256,6 +259,8 @@ test('settings store and resolveChannelConfig support auto fallback, masking, pr
 
     // Task-based resolveChannelConfig checks across antigravity, gemini, openai
     assert.equal(resolveChannelConfig({ provider: 'antigravity' }, agyEnv).model, 'flash_lite');
+    assert.equal(resolveChannelConfig({ provider: 'antigravity', antigravityModel: 'flash' }, agyEnv, { task: 'default' }).model, 'flash');
+    assert.equal(resolveChannelConfig({ provider: 'antigravity', antigravityModel: 'flash' }, agyEnv, { task: 'context_eval' }).model, 'flash_lite');
     assert.equal(resolveChannelConfig({ provider: 'antigravity' }, agyEnv, { task: 'handoff' }).model, 'flash');
     assert.equal(
       resolveChannelConfig({ provider: 'antigravity', handoffAntigravityModel: 'flash_lite' }, agyEnv, { task: 'handoff' }).model,
@@ -316,6 +321,10 @@ test('callAntigravityModel archives, polls, reads temp transcript, and always de
         writeFileSync(join(tempDir, 'transcript.jsonl'), `${JSON.stringify({
           step_index: 1,
           type: 'PLANNER_RESPONSE',
+          input_tokens: 420,
+          output_tokens: 35,
+          cache_read_tokens: 120,
+          model: 'gemini-3.5-flash-extra-low',
           content: '{"stage":"done","predictions":[]}'
         })}\n`, 'utf8');
         return { ok: true, json: async () => ({ conversation: { id: 'temp-conv-1' } }) };
@@ -336,15 +345,21 @@ test('callAntigravityModel archives, polls, reads temp transcript, and always de
       throw new Error(`Unexpected method: ${method}`);
     };
 
+    let agyUsage = null;
     const reply = await callAntigravityModel('predict please', {
       env,
       appDataDir: root,
       model: 'flash_lite',
       fetchImpl: mockFetchSuccess,
       pollIntervalMs: 5,
-      timeoutMs: 1000
+      timeoutMs: 1000,
+      onUsage: u => { agyUsage = u; }
     });
     assert.equal(reply, '{"stage":"done","predictions":[]}');
+    assert.equal(agyUsage?.inputTokens, 420);
+    assert.equal(agyUsage?.outputTokens, 35);
+    assert.equal(agyUsage?.cachedTokens, 120);
+    assert.equal(agyUsage?.resolvedModelLabel, 'gemini-3.5-flash-extra-low');
     assert.deepEqual(calls.map(c => c.method), [
       'CreateConversation',
       'UpdateConversation',
@@ -441,35 +456,89 @@ test('callAntigravityModel archives, polls, reads temp transcript, and always de
 });
 
 test('callGeminiApi and callOpenAiCompatibleApi send expected headers and parse JSON responses', async () => {
+  let geminiUsage = null;
   const geminiOut = await callGeminiApi('hello', {
     apiKey: 'AIza-secret',
+    onUsage: u => { geminiUsage = u; },
     fetchImpl: async (url, init) => {
       assert.doesNotMatch(url, /AIza-secret/);
       assert.equal(init.headers['x-goog-api-key'], 'AIza-secret');
       return {
         ok: true,
         json: async () => ({
-          candidates: [{ content: { parts: [{ text: '{"stage":"g","predictions":[]}' }] } }]
+          candidates: [{ content: { parts: [{ text: '{"stage":"g","predictions":[]}' }] } }],
+          usageMetadata: { promptTokenCount: 210, candidatesTokenCount: 24, cachedContentTokenCount: 90, totalTokenCount: 234 }
         })
       };
     }
   });
   assert.equal(geminiOut, '{"stage":"g","predictions":[]}');
+  assert.deepEqual(geminiUsage, { inputTokens: 210, outputTokens: 24, cachedTokens: 90, thinkingTokens: 0, totalTokens: 234 });
 
+  // disableThinking adds thinkingBudget: 0 only on Gemini 2.5 Flash models
+  let flashBody = null;
+  await callGeminiApi('fast', {
+    apiKey: 'AIza-secret',
+    apiModel: 'gemini-2.5-flash',
+    disableThinking: true,
+    fetchImpl: async (_url, init) => {
+      flashBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: '{}' }] } }] })
+      };
+    }
+  });
+  assert.deepEqual(flashBody?.generationConfig?.thinkingConfig, { thinkingBudget: 0 });
+
+  let proBody = null;
+  await callGeminiApi('pro', {
+    apiKey: 'AIza-secret',
+    apiModel: 'gemini-2.5-pro',
+    disableThinking: true,
+    fetchImpl: async (_url, init) => {
+      proBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: '{}' }] } }] })
+      };
+    }
+  });
+  assert.equal('thinkingConfig' in (proBody?.generationConfig || {}), false);
+
+  let defaultThinkBody = null;
+  await callGeminiApi('flash-with-thinking', {
+    apiKey: 'AIza-secret',
+    apiModel: 'gemini-2.5-flash-lite',
+    disableThinking: false,
+    fetchImpl: async (_url, init) => {
+      defaultThinkBody = JSON.parse(init.body);
+      return {
+        ok: true,
+        json: async () => ({ candidates: [{ content: { parts: [{ text: '{}' }] } }] })
+      };
+    }
+  });
+  assert.equal('thinkingConfig' in (defaultThinkBody?.generationConfig || {}), false);
+
+  let openaiUsage = null;
   const openaiOut = await callOpenAiCompatibleApi('hello', {
     apiKey: 'sk-secret',
+    onUsage: u => { openaiUsage = u; },
     fetchImpl: async (url, init) => {
       assert.match(url, /\/chat\/completions$/);
       assert.equal(init.headers.Authorization, 'Bearer sk-secret');
       return {
         ok: true,
         json: async () => ({
-          choices: [{ message: { content: '{"stage":"o","predictions":[]}' } }]
+          choices: [{ message: { content: '{"stage":"o","predictions":[]}' } }],
+          usage: { prompt_tokens: 180, completion_tokens: 30, total_tokens: 210, prompt_tokens_details: { cached_tokens: 40 } }
         })
       };
     }
   });
   assert.equal(openaiOut, '{"stage":"o","predictions":[]}');
+  assert.deepEqual(openaiUsage, { inputTokens: 180, outputTokens: 30, cachedTokens: 40, thinkingTokens: 0, totalTokens: 210 });
 });
 
 test('createSkillPredictor caches by transcript signature and deduplicates concurrent calls', async () => {
@@ -543,6 +612,17 @@ test('createSkillPredictor caches by transcript signature and deduplicates concu
     const r3 = await predictor.predict({ conversationId: convId, mergedItems: items, force: false });
     assert.equal(llmCalls, 1);
     assert.equal(r3.fromCache, true);
+    assert.ok(r1.runId);
+
+    // Run history records only the non-cached run, and supports adoption tracking
+    const hist = predictor.runHistoryStore.query();
+    assert.equal(hist.summary.totalRuns, 1);
+    assert.equal(hist.runs[0].id, r1.runId);
+    assert.equal(hist.runs[0].kind, 'predict');
+    assert.equal(hist.runs[0].usageSource, 'estimated');
+    assert.ok(hist.runs[0].totalTokens > 0);
+    predictor.runHistoryStore.markAdopted({ runId: r1.runId, skillId: 'global:ego-browser', skillName: '浏览器' });
+    assert.equal(predictor.runHistoryStore.query().summary.adoptionRate, 100);
 
     // invokeModel routes task='handoff' to handoff tier while default stays lightweight
     const requestedUrls = [];
@@ -1229,7 +1309,7 @@ test('readConversationDigest and buildPredictionPrompt distinguish read-only ins
     assert.doesNotMatch(roPrompt, /recentTouchedFiles/);
     assert.doesNotMatch(roPrompt, /结合刚才具体改动的文件/);
     assert.match(roPrompt, /0 到 3 个/);
-    assert.match(roPrompt, /"hasCodeEditsInCurrentTurn": false/);
+    assert.match(roPrompt, /"hasCodeEditsInCurrentTurn":false/);
     assert.match(roPrompt, /主会话工具记录中未发现文件编辑操作/);
     assert.match(roPrompt, /recentReadFiles/);
 
@@ -1275,7 +1355,7 @@ test('readConversationDigest and buildPredictionPrompt distinguish read-only ins
     assert.deepEqual(editDigest.modifiedFiles, ['/Users/demo/project/orders-table.tsx']);
 
     const editPrompt = buildPredictionPrompt(editDigest, items);
-    assert.match(editPrompt, /"hasCodeEditsInCurrentTurn": true/);
+    assert.match(editPrompt, /"hasCodeEditsInCurrentTurn":true/);
     assert.match(editPrompt, /本轮主会话记录到修改了 1 个项目文件/);
   } finally {
     rmSync(root, { recursive: true, force: true });
@@ -1477,7 +1557,7 @@ test('prediction excludes background copilotRole skills, prioritizes manual skil
     assert.doesNotMatch(prompt, /global:ego-browser/);
     assert.doesNotMatch(prompt, /builtin:swarm_monitor/);
     assert.doesNotMatch(prompt, /skill-guide/);
-    assert.match(prompt, /"trigger":"manual"/);
+    assert.match(prompt, /global:interface-review\|界面评审\|manual\|/);
     assert.ok(prompt.indexOf('global:interface-review') < prompt.indexOf('global:better-ui'));
 
     const parsed = parsePredictionResponse(JSON.stringify({
@@ -1525,15 +1605,241 @@ test('prediction excludes background copilotRole skills, prioritizes manual skil
     ];
     const genPrompt = buildGuideGenerationPrompt(pendingBatch);
     assert.match(genPrompt, /"copilotRole"/);
+    assert.match(genPrompt, /"taskWeight"/);
+    assert.match(genPrompt, /"whenNotToUse"/);
     const parsedGuides = parseGeneratedGuidesResponse(JSON.stringify({
       guides: {
-        'global:doc-skill': { title: '文档指南', category: 'Antigravity 管理', summary: '参考文档', copilotRole: 'background' },
-        'global:manual-skill': { title: '手动工具', category: '开发与代码', summary: '手动任务', copilotRole: 'background' }
+        'global:doc-skill': {
+          title: '文档指南',
+          category: 'Antigravity 管理',
+          summary: '参考文档',
+          whenNotToUse: '无需手动调用',
+          copilotRole: 'background',
+          taskWeight: 'light'
+        },
+        'global:manual-skill': {
+          title: '手动工具',
+          category: '开发与代码',
+          summary: '手动任务',
+          whenNotToUse: '单行小修小补无需使用',
+          copilotRole: 'background',
+          taskWeight: 'heavy'
+        }
       }
     }), pendingBatch);
     assert.equal(parsedGuides['global:doc-skill'].copilotRole, 'background');
+    assert.equal(parsedGuides['global:doc-skill'].taskWeight, 'light');
     assert.equal(parsedGuides['global:manual-skill'].copilotRole, 'action');
+    assert.equal(parsedGuides['global:manual-skill'].taskWeight, 'heavy');
+    assert.equal(parsedGuides['global:manual-skill'].whenNotToUse, '单行小修小补无需使用');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('readConversationDigest tracks agy-fast apply_edits scale and refinePredictions caps reviews and tiny-edit heavy skills', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-predict-scale-'));
+  try {
+    const convTiny = 'conv-tiny-edit';
+    const logsTiny = join(root, 'brain', convTiny, '.system_generated', 'logs');
+    mkdirSync(logsTiny, { recursive: true });
+    writeFileSync(join(logsTiny, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>把按钮文案从确定改成保存</USER_REQUEST>' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '',
+        tool_calls: [
+          {
+            name: 'mcp_agy-fast_fast_apply_edits',
+            args: {
+              cwd: '/Users/demo/proj',
+              edits: [{ path: 'src/button.tsx', hunks: [{ target: '确定', replacement: '保存' }] }]
+            }
+          }
+        ]
+      }),
+      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: '已将按钮文案修改为「保存」。' })
+    ].join('\n'), 'utf8');
+
+    const tinyDigest = readConversationDigest(convTiny, { appDataDir: root });
+    assert.equal(tinyDigest.hasCodeEditsInCurrentTurn, true);
+    assert.deepEqual(tinyDigest.modifiedFilesInCurrentTurn, ['/Users/demo/proj/src/button.tsx']);
+    assert.equal(tinyDigest.editOpsInCurrentTurn, 1);
+    assert.equal(tinyDigest.changeScaleInCurrentTurn, 'tiny');
+    assert.equal(tinyDigest.changeScaleInConversation, 'tiny');
+
+    const items = [
+      {
+        id: 'plugin:agy-pstack/pstack-interrogate',
+        name: 'pstack-interrogate',
+        displayTitle: 'Pstack 敌意代码审查',
+        slashCommand: '/pstack-interrogate',
+        source: 'plugin',
+        triggerMode: 'manual',
+        copilotRole: 'action',
+        taskWeight: 'heavy',
+        enabled: true,
+        filePath: '/skills/pstack-interrogate/SKILL.md',
+        displaySummary: '对抗性代码审查',
+        displayWhenNotToUse: '单行小修小补无需使用',
+        displayDistinction: '重型实测审查'
+      },
+      {
+        id: 'global:interface-review',
+        name: 'interface-review',
+        displayTitle: '界面改动质量审查',
+        slashCommand: '/interface-review',
+        source: 'global',
+        triggerMode: 'manual',
+        copilotRole: 'action',
+        taskWeight: 'heavy',
+        enabled: true,
+        filePath: '/skills/interface-review/SKILL.md',
+        displaySummary: '全面界面质量审查'
+      },
+      {
+        id: 'global:better-writing',
+        name: 'better-writing',
+        displayTitle: '界面文案优化',
+        slashCommand: '/better-writing',
+        source: 'global',
+        triggerMode: 'both',
+        copilotRole: 'action',
+        taskWeight: 'light',
+        enabled: true,
+        filePath: '/skills/better-writing/SKILL.md',
+        displaySummary: '按钮与提示文案润色'
+      }
+    ];
+
+    const tinyPrompt = buildPredictionPrompt(tinyDigest, items);
+    assert.match(tinyPrompt, /"changeScaleInCurrentTurn":"tiny"/);
+    assert.match(tinyPrompt, /plugin:agy-pstack\/pstack-interrogate\|Pstack 敌意代码审查\|manual\|heavy\|对抗性代码审查/);
+    assert.match(tinyPrompt, /\|避坑:单行小修小补无需使用/);
+    assert.match(tinyPrompt, /\|区别:重型实测审查/);
+    assert.doesNotMatch(tinyPrompt, /"summary":|"category":/);
+    assert.match(tinyPrompt, /杀鸡不用牛刀/);
+
+    // Direct refinePredictions checks
+    const samplePreds = [
+      { id: 'plugin:agy-pstack/pstack-interrogate', name: 'pstack-interrogate', slashCommand: '/pstack-interrogate', taskWeight: 'heavy', confidence: 'high' },
+      { id: 'global:interface-review', name: 'interface-review', slashCommand: '/interface-review', taskWeight: 'heavy', confidence: 'medium' },
+      { id: 'global:better-writing', name: 'better-writing', slashCommand: '/better-writing', taskWeight: 'light', confidence: 'medium' }
+    ];
+    // On tiny edit: heavy skills are filtered out unless explicitly requested; light skill stays
+    assert.deepEqual(
+      refinePredictions(samplePreds, { digest: tinyDigest }).map(p => p.name),
+      ['better-writing']
+    );
+    // On medium/large edit: single-review cap keeps only the first review skill + light skill
+    const mediumDigest = {
+      ...tinyDigest,
+      changeScaleInCurrentTurn: 'medium',
+      changeScaleInConversation: 'medium'
+    };
+    assert.deepEqual(
+      refinePredictions(samplePreds, { digest: mediumDigest }).map(p => p.name),
+      ['pstack-interrogate', 'better-writing']
+    );
+    // If user explicitly asks for pstack-interrogate even on a tiny edit, keep it
+    const explicitTinyDigest = {
+      ...tinyDigest,
+      userMessages: ['改完按钮文案了，准备跑 /pstack-interrogate 检查']
+    };
+    assert.deepEqual(
+      refinePredictions(samplePreds, { digest: explicitTinyDigest }).map(p => p.name),
+      ['pstack-interrogate', 'better-writing']
+    );
+
+    // End-to-end predictor.predict applies refinePredictions before caching
+    const predictor = createSkillPredictor({
+      dataDir: root,
+      appDataDir: root,
+      env: { GEMINI_API_KEY: 'AIza-mock' },
+      fetchImpl: async () => ({
+        ok: true,
+        json: async () => ({
+          candidates: [{
+            content: {
+              parts: [{
+                text: JSON.stringify({
+                  stage: '修改按钮文案',
+                  predictions: [
+                    { id: 'plugin:agy-pstack/pstack-interrogate', confidence: 'high', reason: '刚改完代码做审查', prompt: '/pstack-interrogate' },
+                    { id: 'global:better-writing', confidence: 'medium', reason: '可顺带检查按钮文案风格', prompt: '/better-writing' }
+                  ]
+                })
+              }]
+            }
+          }]
+        })
+      })
+    });
+
+    const res = await predictor.predict({ conversationId: convTiny, mergedItems: items, force: true });
+    assert.deepEqual(res.predictions.map(p => p.name), ['better-writing']);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('stripMarkdownLinksForPrompt and compactPromptPaths clean file:// links and workspace/home prefixes', () => {
+  assert.equal(
+    stripMarkdownLinksForPrompt('已在 [predictor.mjs](file:///Users/demo/agy-kit/lib/predictor.mjs#L10-L20) 与 [官网](https://example.com) 更新'),
+    '已在 predictor.mjs 与 [官网](https://example.com) 更新'
+  );
+
+  assert.deepEqual(
+    compactPromptPaths(
+      ['/Users/demo/agy-kit/lib/predictor.mjs', '/Users/demo/notes/todo.md', '/tmp/other.txt'],
+      [{ path: '/Users/demo/agy-kit', name: 'agy-kit' }],
+      '/Users/demo'
+    ),
+    ['lib/predictor.mjs', '~/notes/todo.md', '/tmp/other.txt']
+  );
+
+  assert.deepEqual(
+    compactPromptPaths(
+      ['/Users/demo/agy-kit/lib/a.mjs', '/Users/demo/figra/src/b.ts'],
+      [
+        { path: '/Users/demo/agy-kit', name: 'agy-kit' },
+        { path: '/Users/demo/figra', name: 'figra' }
+      ],
+      '/Users/demo'
+    ),
+    ['agy-kit/lib/a.mjs', 'figra/src/b.ts']
+  );
+
+  const prompt = buildPredictionPrompt(
+    {
+      workspaces: [{ path: '/Users/demo/agy-kit', name: 'agy-kit' }],
+      modifiedFilesInCurrentTurn: ['/Users/demo/agy-kit/lib/predictor.mjs'],
+      modifiedFiles: ['/Users/demo/agy-kit/lib/predictor.mjs'],
+      readFiles: ['/Users/demo/agy-kit/lib/context-advisor.mjs'],
+      userMessages: ['改一下提示词'],
+      assistantReplies: ['已更新 [predictor.mjs](file:///Users/demo/agy-kit/lib/predictor.mjs#L1-L10)。'],
+      commands: []
+    },
+    [
+      {
+        id: 'global:better-writing',
+        name: 'better-writing',
+        displayTitle: '文案优化',
+        slashCommand: '/better-writing',
+        triggerMode: 'both',
+        taskWeight: 'light',
+        enabled: true,
+        filePath: '/skills/better-writing/SKILL.md',
+        displaySummary: '优化提示文案'
+      }
+    ]
+  );
+  assert.doesNotMatch(prompt, /file:\/\/\/Users\/demo/);
+  assert.doesNotMatch(prompt, /\/Users\/demo\/agy-kit\//);
+  assert.match(prompt, /"modifiedFilesInCurrentTurn":\["lib\/predictor\.mjs"\]/);
+  assert.match(prompt, /"recentReadFiles":\["lib\/context-advisor\.mjs"\]/);
+  assert.match(prompt, /已更新 predictor\.mjs。/);
+  assert.match(prompt, /global:better-writing\|文案优化\|both\|light\|优化提示文案/);
 });

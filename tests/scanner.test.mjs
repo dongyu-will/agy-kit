@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { inferDefaultCopilotRole, inferTriggerMode, normalizeWorkspaceDirs, parseSkillFrontmatter, scanSkills } from '../lib/scanner.mjs';
+import { inferDefaultCopilotRole, inferDefaultTaskWeight, inferTriggerMode, normalizeWorkspaceDirs, parseSkillFrontmatter, scanSkills } from '../lib/scanner.mjs';
 
 test('parseSkillFrontmatter handles single-line, multiline blocks, quotes, and flags', () => {
   const raw = `---
@@ -464,6 +464,53 @@ description: Platform guide ${i}.
     assert.equal(byName.get('chrome-ext')?.copilotRole, 'action');
     assert.equal(byName.get('doc-1')?.copilotRole, 'background');
     assert.equal(byName.get('doc-4')?.copilotRole, 'background');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('inferDefaultTaskWeight and scanSkills classify light, standard, heavy, and explicit overrides', () => {
+  assert.equal(inferDefaultTaskWeight({ name: 'pstack-interrogate', description: 'Code review' }), 'heavy');
+  assert.equal(inferDefaultTaskWeight({ name: 'nightly-release-ship', description: 'Ship repos' }), 'heavy');
+  assert.equal(inferDefaultTaskWeight({ name: 'interface-review', description: 'Review UI' }), 'heavy');
+  assert.equal(inferDefaultTaskWeight({ name: 'swarm', description: 'Multi-agent swarm' }), 'heavy');
+  assert.equal(inferDefaultTaskWeight({ name: 'custom-checker', description: 'Run adversarial full audit across multiple repos' }), 'heavy');
+  assert.equal(inferDefaultTaskWeight({ name: 'better-writing', description: 'Polish button copy' }), 'light');
+  assert.equal(inferDefaultTaskWeight({ name: 'better-ui', description: 'UI surface polish' }), 'light');
+  assert.equal(inferDefaultTaskWeight({ name: 'toy', description: 'Publish to Toy' }), 'light');
+  assert.equal(inferDefaultTaskWeight({ name: 'generic-helper', description: 'Run helper command' }), 'standard');
+  assert.equal(
+    inferDefaultTaskWeight({
+      name: 'pstack-interrogate',
+      description: 'Adversarial review',
+      frontmatter: { 'task-weight': 'light' }
+    }),
+    'light'
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'agy-skill-weight-'));
+  try {
+    const configDir = join(root, 'config');
+    const appDataDir = join(root, 'appdata');
+    mkdirSync(join(configDir, 'skills', 'heavy-custom'), { recursive: true });
+    writeFileSync(join(configDir, 'skills', 'heavy-custom', 'SKILL.md'), `---
+name: heavy-custom
+description: Deep cross-module audit.
+task-weight: heavy
+---
+`, 'utf8');
+    mkdirSync(join(configDir, 'skills', 'better-writing'), { recursive: true });
+    writeFileSync(join(configDir, 'skills', 'better-writing', 'SKILL.md'), `---
+name: better-writing
+description: Copy polish.
+---
+`, 'utf8');
+
+    const skills = scanSkills({ configDir, appDataDir });
+    const byName = new Map(skills.map(s => [s.name, s]));
+    assert.equal(byName.get('heavy-custom')?.explicitTaskWeight, 'heavy');
+    assert.equal(byName.get('heavy-custom')?.taskWeight, 'heavy');
+    assert.equal(byName.get('better-writing')?.taskWeight, 'light');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

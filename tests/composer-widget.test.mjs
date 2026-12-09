@@ -290,7 +290,7 @@ test('startCdpHost validates native-composer-widget.mjs on reinject and preserve
   const libDir = join(dir, 'lib');
   mkdirSync(libDir, { recursive: true });
   const srcLibDir = new URL('../lib/', import.meta.url).pathname;
-  for (const f of ['ui-tokens.mjs', 'native-sidebar-rail.mjs', 'native-empty-workspaces.mjs', 'native-topbar-tabs.mjs', 'native-browser-toolbar.mjs', 'native-speed-widget.mjs', 'native-control-page.mjs', 'client-runtime.js']) {
+  for (const f of ['ui-tokens.mjs', 'native-sidebar-rail.mjs', 'native-empty-workspaces.mjs', 'native-topbar-tabs.mjs', 'native-browser-toolbar.mjs', 'native-control-page.mjs', 'client-runtime.js']) {
     copyFileSync(join(srcLibDir, f), join(libDir, f));
   }
   const widgetPath = join(libDir, 'native-composer-widget.mjs');
@@ -745,6 +745,65 @@ test('createComposerSkillWidget preserves scroll position across polls, backgrou
     assert.equal(pop.querySelector('.agy-sg-stage-row'), null);
     assert.equal(pop.querySelector('.agy-sg-prompt'), null);
     assert.equal(pop.querySelector('.agy-sg-card')?.tagName, 'BUTTON');
+    // 2b. Clicking a predicted skill card reports adoption with runId and skillId
+    const adoptCalls = [];
+    statusReply = {
+      ...statusReply,
+      stale: false,
+      cachedPrediction: {
+        ...cachedNoFromCache,
+        runId: 'run_adopt_1',
+        predictions: [
+          { id: 'global:demo', name: 'demo', displayTitle: '演示 Skill', slashCommand: '/demo', confidence: 'high', reason: '合适', prompt: '/demo test' }
+        ]
+      }
+    };
+    const origBridgeCall = widget;
+    void origBridgeCall;
+    // Test adoption reporting via fresh widget instance with card click
+    const adoptDom = createWidgetTestDom('/c/conv-adopt');
+    let adoptWidget = null;
+    try {
+      adoptWidget = createComposerSkillWidget({
+        bundleHash: 'v-adopt',
+        bridgeCall(raw) {
+          const req = JSON.parse(raw);
+          if (req.action === 'predict.status') {
+            queueMicrotask(() => adoptWidget.resolveBridge(req.id, {
+              ok: true,
+              hasTranscript: true,
+              readyForAutoPredict: false,
+              transcriptSignature: 'sig-adopt',
+              settings: { autoPredict: false, autoContextAdvice: false },
+              cachedPrediction: {
+                transcriptSignature: 'sig-adopt',
+                runId: 'run_adopt_1',
+                predictions: [{ id: 'global:demo', name: 'demo', displayTitle: '演示 Skill', slashCommand: '/demo', confidence: 'high', reason: '合适', prompt: '/demo test' }]
+              }
+            }));
+          } else if (req.action === 'predict.history.adopt') {
+            adoptCalls.push(req.params);
+            queueMicrotask(() => adoptWidget.resolveBridge(req.id, { ok: true, adopted: true }));
+          }
+        }
+      });
+      await new Promise(r => setTimeout(r, 10));
+      document.querySelector('.agy-sg-trigger').click();
+      await new Promise(r => setTimeout(r, 10));
+      const adoptCard = document.getElementById('agy-skill-guide-popover')?.querySelector('.agy-sg-card');
+      assert.ok(adoptCard);
+      adoptCard.click();
+      await new Promise(r => setTimeout(r, 10));
+      assert.deepEqual(adoptCalls, [{
+        runId: 'run_adopt_1',
+        conversationId: 'conv-adopt',
+        skillId: 'global:demo',
+        skillName: '演示 Skill'
+      }]);
+    } finally {
+      adoptDom.restore(adoptWidget);
+    }
+
     assert.equal(pendingSkills.length, 0);
     assert.equal(pendingGuides.length, 0);
   } finally {
@@ -833,8 +892,11 @@ function createWidgetTestDom(pathname = '/c/conv-A') {
     getBoundingClientRect() { return { left: 20, top: 400, right: 300, bottom: 440, width: 280, height: 40 }; }
     matches(sel) {
       if (sel.startsWith('.')) return sel.slice(1).split('.').every(c => this.classList.contains(c));
-      const m = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
-      if (m) return m[2] === undefined ? this.attrs.has(m[1]) : this.attrs.get(m[1]) === m[2];
+      const m = sel.match(/^([a-z]+)?\[([^=\]]+)(?:="([^"]*)")?\]$/i);
+      if (m) {
+        if (m[1] && this.tagName !== m[1].toUpperCase()) return false;
+        return m[3] === undefined ? this.attrs.has(m[2]) : this.attrs.get(m[2]) === m[3];
+      }
       return /^[a-z]+$/i.test(sel) ? this.tagName === sel.toUpperCase() : false;
     }
     closest(sel) {
@@ -1141,11 +1203,16 @@ test('createComposerSkillWidget skips predict.status polling on idle ticks when 
   }
 });
 
-test('createComposerSkillWidget renders Context Advisor card, inserts /compact focus, and inserts handoff summary into composer', async () => {
+test('createComposerSkillWidget renders Context Advisor card, inserts /compact focus, and creates new handoff conversation', async () => {
   const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
   const dom = createWidgetTestDom('/c/conv-ctx-ui');
   let widget = null;
   try {
+    const navigatedUrls = [];
+    window.location = {
+      assign(url) { navigatedUrls.push(url); }
+    };
+
     let insertedText = '';
     const card = document.querySelector('.surface-composer-card');
     const origCardQuery = card.querySelector.bind(card);
@@ -1221,16 +1288,14 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
             updatedAt: '2026-12-09T02:01:00.000Z'
           };
           queueMicrotask(() => widget.resolveBridge(req.id, { ok: true, advice: currentAdvice }));
-        } else if (req.action === 'context.handoff.draft') {
+        } else if (req.action === 'context.handoff.create') {
           queueMicrotask(() => widget.resolveBridge(req.id, {
             ok: true,
-            draft: {
-              sourceConversationId: 'conv-ctx-ui',
-              channel: 'antigravity',
-              model: 'flash',
-              title: '交接：完成前端验证',
-              prompt: '**当前目标**\n接着验证上下文卡片 UI。'
-            }
+            sourceConversationId: 'conv-ctx-ui',
+            conversationId: 'conv-handoff-new-1',
+            url: '/c/conv-handoff-new-1',
+            title: '交接：完成前端验证',
+            prompt: '**当前目标**\n接着验证上下文卡片 UI。'
           }));
         } else if (req.action === 'skills.list') {
           queueMicrotask(() => widget.resolveBridge(req.id, {
@@ -1255,6 +1320,7 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
     assert.equal(ctxCard.getAttribute('data-context-action'), 'compact');
     assert.match(ctxCard.textContent, /建议压缩上下文/);
     assert.match(ctxCard.textContent, /\/compact 保留认证重构结论/);
+    assert.equal(pop.querySelector('[data-sg-context-handoff="true"]')?.textContent, '交接');
 
     // Dismissing clears warn dot, hides quiet bar, and keeps eval shortcut on predict bar (no standalone handoff)
     pop.querySelector('[data-sg-context-dismiss="true"]').click();
@@ -1271,12 +1337,13 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
     await new Promise(r => setTimeout(r, 15));
     assert.equal(triggerBtn.classList.contains('has-ctx-warn'), true);
     assert.equal(pop.querySelector('[data-sg-context-card="true"]').getAttribute('data-context-action'), 'handoff');
+    assert.equal(pop.querySelector('[data-sg-context-handoff="true"]')?.textContent, '新建交接');
 
     // Clicking secondary /compact button inserts /compact and closes popover
     pop.querySelector('[data-sg-context-compact="true"]').click();
     assert.equal(insertedText, '/compact');
 
-    // Reopen and click handoff -> directly inserts draft.prompt into composer and closes popover (no subview form)
+    // Reopen and click handoff -> calls context.handoff.create, closes popover, and navigates to new conversation
     insertedText = '';
     triggerBtn.click();
     await new Promise(r => setTimeout(r, 15));
@@ -1285,9 +1352,11 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
     await new Promise(r => setTimeout(r, 15));
 
     assert.equal(document.getElementById('agy-skill-guide-popover'), null);
-    assert.equal(insertedText, '**当前目标**\n接着验证上下文卡片 UI。');
-    assert.match(document.body.querySelector('.agy-sg-toast')?.textContent || '', /已填入交接摘要/);
-    assert.equal(actions.includes('context.handoff.create'), false);
+    assert.equal(insertedText, '');
+    assert.deepEqual(navigatedUrls, ['/c/conv-handoff-new-1']);
+    assert.match(document.body.querySelector('.agy-sg-toast')?.textContent || '', /已新建交接对话，正在跳转/);
+    assert.equal(actions.includes('context.handoff.create'), true);
+    assert.equal(actions.includes('context.handoff.draft'), false);
 
     // Stale cached advice suppresses warn dot and renders quiet updated state
     const staleDom = createWidgetTestDom('/c/conv-ctx-stale');
@@ -1350,11 +1419,17 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
       staleDom.restore(staleWidget);
     }
 
-    // Existing composer draft is preserved when clicking /compact (copied) + inline handoff error allows retry & falls back to clipboard
+    // Existing composer draft is preserved when clicking /compact (copied) + inline handoff error allows retry & prefers sidebar link navigation
     const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
     const draftDom = createWidgetTestDom('/c/conv-ctx-draft');
     let draftWidget = null;
     try {
+      let sidebarClicked = false;
+      const sidebarLink = document.createElement('a');
+      sidebarLink.setAttribute('href', '/c/conv-handoff-retry-1');
+      sidebarLink.addEventListener('click', () => { sidebarClicked = true; });
+      document.body.appendChild(sidebarLink);
+
       const draftText = '正在写一半的消息';
       let copiedText = '';
       const origExecCommand = document.execCommand;
@@ -1378,8 +1453,8 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
         return origDCardQuery(sel);
       };
 
-      let failDraftOnce = true;
-      let draftCalls = 0;
+      let failCreateOnce = true;
+      let createCalls = 0;
 
       draftWidget = createComposerSkillWidget({
         bundleHash: 'v-ctx-draft',
@@ -1414,20 +1489,19 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
                 updatedAt: '2026-12-09T02:00:00.000Z'
               }
             }));
-          } else if (req.action === 'context.handoff.draft') {
-            draftCalls += 1;
-            if (failDraftOnce) {
-              failDraftOnce = false;
-              queueMicrotask(() => draftWidget.resolveBridge(req.id, { ok: false, error: '临时生成失败' }));
+          } else if (req.action === 'context.handoff.create') {
+            createCalls += 1;
+            if (failCreateOnce) {
+              failCreateOnce = false;
+              queueMicrotask(() => draftWidget.resolveBridge(req.id, { ok: false, error: '临时创建失败' }));
             } else {
               queueMicrotask(() => draftWidget.resolveBridge(req.id, {
                 ok: true,
-                draft: {
-                  sourceConversationId: 'conv-ctx-draft',
-                  transcriptSignature: 'sig-d1',
-                  title: '交接标题',
-                  prompt: '生成的交接摘要内容'
-                }
+                sourceConversationId: 'conv-ctx-draft',
+                conversationId: 'conv-handoff-retry-1',
+                url: '/c/conv-handoff-retry-1',
+                title: '交接标题',
+                prompt: '生成的交接摘要内容'
               }));
             }
           } else if (req.action === 'skills.list') {
@@ -1452,18 +1526,19 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
       assert.equal(draftText, '正在写一半的消息');
       assert.equal(copiedText, '/compact 保留草稿测试');
 
-      // Clicking 交接 on transient error shows inline error without closing popover, and retrying inserts (or copies on fallback)
+      // Clicking 交接 on transient error shows inline error without closing popover, and retrying creates + clicks sidebar link
       dPop.querySelector('[data-sg-context-handoff="true"]').click();
       await new Promise(r => setTimeout(r, 15));
-      assert.equal(draftCalls, 1);
-      assert.equal(dPop.querySelector('[data-sg-handoff-error="true"]')?.textContent, '临时生成失败');
+      assert.equal(createCalls, 1);
+      assert.equal(dPop.querySelector('[data-sg-handoff-error="true"]')?.textContent, '临时创建失败');
       assert.ok(document.getElementById('agy-skill-guide-popover'));
 
       dPop.querySelector('[data-sg-context-handoff="true"]').click();
       await new Promise(r => setTimeout(r, 15));
-      assert.equal(draftCalls, 2);
+      assert.equal(createCalls, 2);
       assert.equal(document.getElementById('agy-skill-guide-popover'), null);
-      assert.equal(copiedText, '生成的交接摘要内容');
+      assert.equal(sidebarClicked, true);
+      assert.equal(draftText, '正在写一半的消息');
     } finally {
       if (origNavigatorDesc) {
         Object.defineProperty(globalThis, 'navigator', origNavigatorDesc);
@@ -1685,31 +1760,17 @@ test('insertPromptIntoComposer handles double-buffered React fibers, direct fall
   assert.equal(unknownEnv.getJoinedText(), '/nonexistent 继续');
 });
 
-test('createComposerSkillWidget guards handoff insertion across route change and syncs closed-widget settings', async () => {
+test('createComposerSkillWidget guards handoff navigation across route change and syncs closed-widget settings', async () => {
   const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
   const dom = createWidgetTestDom('/c/conv-origin');
   let widget = null;
   try {
-    let insertedText = '';
-    const card = document.querySelector('.surface-composer-card');
-    const origCardQuery = card.querySelector.bind(card);
-    card.querySelector = sel => {
-      if (String(sel).includes('data-lexical-editor')) {
-        return {
-          get textContent() { return insertedText; },
-          focus() {},
-          __lexicalEditor: {
-            getEditorState() {
-              return { _nodeMap: new Map([['root', { selectEnd: () => ({ insertText(t) { insertedText += t; } }) }]]) };
-            },
-            update(fn) { fn(); }
-          }
-        };
-      }
-      return origCardQuery(sel);
+    const navigatedUrls = [];
+    window.location = {
+      assign(url) { navigatedUrls.push(url); }
     };
 
-    let resolveDraft = null;
+    let resolveCreate = null;
     const statusActions = [];
 
     widget = createComposerSkillWidget({
@@ -1745,14 +1806,14 @@ test('createComposerSkillWidget guards handoff insertion across route change and
               updatedAt: '2026-12-09T02:00:00.000Z'
             }
           }));
-        } else if (req.action === 'context.handoff.draft') {
-          resolveDraft = () => widget.resolveBridge(req.id, {
+        } else if (req.action === 'context.handoff.create') {
+          resolveCreate = () => widget.resolveBridge(req.id, {
             ok: true,
-            draft: {
-              sourceConversationId: 'conv-origin',
-              title: '旧会话标题',
-              prompt: '旧会话交接内容'
-            }
+            sourceConversationId: 'conv-origin',
+            conversationId: 'conv-stale-new',
+            url: '/c/conv-stale-new',
+            title: '旧会话标题',
+            prompt: '旧会话交接内容'
           });
         }
       }
@@ -1767,17 +1828,87 @@ test('createComposerSkillWidget guards handoff insertion across route change and
     assert.ok(statusActions.includes('predict.status'));
     assert.ok(statusActions.includes('context.status'));
 
-    // 2. Navigating to another conversation before context.handoff.draft resolves drops stale insertion
+    // 2. Navigating to another conversation before context.handoff.create resolves drops stale navigation
     document.querySelector('.agy-sg-trigger').click();
     await new Promise(r => setTimeout(r, 15));
     const pop = document.getElementById('agy-skill-guide-popover');
     pop.querySelector('[data-sg-context-handoff="true"]').click();
-    assert.ok(resolveDraft);
+    assert.ok(resolveCreate);
 
     globalThis.location.pathname = '/c/conv-other';
-    resolveDraft();
+    resolveCreate();
     await new Promise(r => setTimeout(r, 15));
-    assert.equal(insertedText, '');
+    assert.deepEqual(navigatedUrls, []);
+  } finally {
+    dom.restore(widget);
+  }
+});
+
+test('createComposerSkillWidget lights up .has-pred dot only when high-confidence prediction exists', async () => {
+  const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
+  const dom = createWidgetTestDom('/c/conv-dot-confidence');
+  let widget = null;
+  try {
+    let nextConfidence = 'medium';
+    widget = createComposerSkillWidget({
+      bundleHash: 'v-dot-confidence',
+      bridgeCall(raw) {
+        const req = JSON.parse(raw);
+        if (req.action === 'predict.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
+            ok: true,
+            hasTranscript: true,
+            readyForAutoPredict: false,
+            transcriptSignature: 'sig-1',
+            stale: false,
+            settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: false },
+            cachedPrediction: {
+              updatedAt: '2026-12-09T07:00:00.000Z',
+              transcriptSignature: 'sig-1',
+              stage: '微调',
+              predictions: [{ name: 'better-writing', displayTitle: '文案优化', confidence: 'medium', reason: '轻量可选', prompt: '/better-writing' }]
+            }
+          }));
+        } else if (req.action === 'context.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
+            ok: true,
+            hasTranscript: true,
+            transcriptSignature: 'sig-1',
+            readyForAutoEvaluate: false,
+            autoContextAdvice: false,
+            gate: { shouldAutoEvaluate: false, triggers: [], metrics: {} },
+            cachedAdvice: null
+          }));
+        } else if (req.action === 'predict.run') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
+            ok: true,
+            prediction: {
+              updatedAt: '2026-12-09T07:01:00.000Z',
+              transcriptSignature: 'sig-2',
+              stage: '推进',
+              predictions: [{ name: 'toy', displayTitle: 'Toy 发布', confidence: nextConfidence, reason: '明确可发布', prompt: '/toy' }]
+            }
+          }));
+        }
+      }
+    });
+
+    await new Promise(r => setTimeout(r, 15));
+    const triggerBtn = document.querySelector('.agy-sg-trigger');
+    triggerBtn.click();
+    await new Promise(r => setTimeout(r, 15));
+
+    // Medium-only prediction renders inside popover but does NOT light up .has-pred
+    const pop = document.getElementById('agy-skill-guide-popover');
+    assert.match(pop.textContent, /文案优化/);
+    assert.equal(triggerBtn.classList.contains('has-pred'), false);
+
+    // High-confidence prediction DOES light up .has-pred
+    nextConfidence = 'high';
+    pop.querySelector('[data-sg-predict-run="true"]').click();
+    await new Promise(r => setTimeout(r, 15));
+    assert.match(pop.textContent, /Toy 发布/);
+    assert.equal(triggerBtn.classList.contains('has-pred'), true);
   } finally {
     dom.restore(widget);
   }
