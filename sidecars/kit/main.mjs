@@ -17,11 +17,13 @@ const version = pkg.version || '0.1.0';
 const settingsStore = createSettingsStore();
 const debugLauncher = createDebugLauncher();
 const devtoolsBridge = createDevToolsBridge();
-const skillCopilotBridge = createSkillCopilotBridge();
 const speedStatsBridge = createSpeedStatsBridge();
+const skillCopilotBridge = createSkillCopilotBridge({
+  speedStatsStore: speedStatsBridge.speedStatsStore
+});
 const updater = createUpdater();
 
-const handleBridgeRequest = async (action, params = {}) => {
+const handleBridgeRequest = async (action, params = {}, meta = {}) => {
   if (action === 'kit.state') {
     return { ok: true, ...getState() };
   }
@@ -50,7 +52,7 @@ const handleBridgeRequest = async (action, params = {}) => {
     return speedStatsBridge.handleBridgeAction(action, params);
   }
   if (skillCopilotBridge.handlesAction(action)) {
-    return skillCopilotBridge.handleBridgeAction(action, params);
+    return skillCopilotBridge.handleBridgeAction(action, params, meta);
   }
   if (typeof action === 'string' && action.startsWith('emulation.')) {
     return devtoolsBridge.handleBridgeAction(action, params);

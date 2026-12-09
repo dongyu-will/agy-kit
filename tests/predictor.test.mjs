@@ -70,6 +70,60 @@ test('readConversationDigest extracts USER_INPUT, double-quoted tool args, touch
 
     const bad = readConversationDigest('../etc', { appDataDir: root });
     assert.equal(bad.exists, false);
+
+    const mentionId = 'conv-compact-mention';
+    const mentionDir = join(root, 'brain', mentionId, '.system_generated', 'logs');
+    mkdirSync(mentionDir, { recursive: true });
+    writeFileSync(join(mentionDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nShould I run /compact now?\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Not yet.' })
+    ].join('\n'), 'utf8');
+    const mentionDigest = readConversationDigest(mentionId, { appDataDir: root });
+    assert.equal(mentionDigest.hasCompacted, false);
+    assert.equal(mentionDigest.turnsSinceLastCompact, 1);
+
+    const cmdId = 'conv-compact-cmd';
+    const cmdDir = join(root, 'brain', cmdId, '.system_generated', 'logs');
+    mkdirSync(cmdDir, { recursive: true });
+    writeFileSync(join(cmdDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nFirst turn\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n/compact keep summary\n</USER_REQUEST>' })
+    ].join('\n'), 'utf8');
+    const cmdDigest = readConversationDigest(cmdId, { appDataDir: root });
+    assert.equal(cmdDigest.hasCompacted, true);
+    assert.equal(cmdDigest.compactCount, 1);
+    assert.equal(cmdDigest.turnsSinceLastCompact, 0);
+
+    // Signal-to-noise, large/truncated outputs, image reads/inline images, and reset on /compact
+    const noiseId = 'conv-noise-images';
+    const noiseDir = join(root, 'brain', noiseId, '.system_generated', 'logs');
+    mkdirSync(noiseDir, { recursive: true });
+    writeFileSync(join(noiseDir, 'transcript.jsonl'), [
+      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n分析截图\n</USER_REQUEST>' }),
+      JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        content: '',
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/old-shot.png' } }]
+      }),
+      JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'x'.repeat(5000), truncated_fields: ['content'] }),
+      JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: '<USER_REQUEST>\n/compact 清理旧图与日志\n</USER_REQUEST>' }),
+      JSON.stringify({ step_index: 4, type: 'USER_INPUT', content: '<USER_REQUEST>\n看下这张新截图\n</USER_REQUEST>' }),
+      JSON.stringify({
+        step_index: 5,
+        type: 'PLANNER_RESPONSE',
+        content: '',
+        tool_calls: [{ name: 'read_file', args: { Path: '/tmp/new-shot.webp' } }]
+      }),
+      JSON.stringify({ step_index: 6, type: 'GENERIC', content: `data:image/png;base64,AAA ${'y'.repeat(4200)}` }),
+      JSON.stringify({ step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', content: '新截图已分析完毕。' })
+    ].join('\n'), 'utf8');
+    const noiseDigest = readConversationDigest(noiseId, { appDataDir: root });
+    assert.equal(noiseDigest.compactCount, 1);
+    assert.equal(noiseDigest.turnsSinceLastCompact, 1);
+    assert.equal(noiseDigest.imageCount, 2);
+    assert.equal(noiseDigest.largeToolOutputCount, 1);
+    assert.ok(noiseDigest.toolNoiseRatio >= 90);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -161,6 +215,7 @@ test('settings store and resolveChannelConfig support auto fallback, masking, pr
     assert.equal(initPub.effectiveChannel, 'antigravity');
     assert.equal(initPub.effectiveModel, 'flash_lite');
     assert.equal(initPub.hasApiKey, false);
+    assert.equal(initPub.autoContextAdvice, false);
 
     const updated1 = store.update({ apiKey: 'sk-test-1234567890' }, agyEnv);
     assert.equal(updated1.hasApiKey, true);
@@ -168,9 +223,10 @@ test('settings store and resolveChannelConfig support auto fallback, masking, pr
     assert.equal('apiKey' in updated1, false);
     assert.equal(updated1.effectiveChannel, 'openai');
 
-    const updated2 = store.update({ autoPredict: true }, agyEnv);
+    const updated2 = store.update({ autoPredict: true, autoContextAdvice: true }, agyEnv);
     assert.equal(updated2.hasApiKey, true);
     assert.equal(updated2.autoPredict, true);
+    assert.equal(updated2.autoContextAdvice, true);
 
     const cleared = store.update({ clearApiKey: true }, agyEnv);
     assert.equal(cleared.hasApiKey, false);
