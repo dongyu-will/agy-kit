@@ -19,6 +19,24 @@ import {
 } from '../lib/context-advisor.mjs';
 import { createRunHistoryStore } from '../lib/run-history.mjs';
 
+function makeFakeSpeedStats(getTokens, getModelKey = () => 'gemini-4-neon-high') {
+  return {
+    getStats() {
+      return {
+        summary: {
+          latestPromptTokens: getTokens(),
+          latestModelKey: getModelKey(),
+          medianTtftMs: 1800,
+          cacheHitRatio: 85,
+          llmCount: 5,
+          errorCount: 0,
+          status: 'fast'
+        }
+      };
+    }
+  };
+}
+
 function makeTranscriptLines(turns = 1, { compactAtTurn = -1, errorCount = 0 } = {}) {
   const lines = [];
   let step = 0;
@@ -393,21 +411,7 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
 
     let currentTokens = 50000;
     let currentModelKey = 'gemini-4-neon-high';
-    const fakeSpeedStats = {
-      getStats() {
-        return {
-          summary: {
-            latestPromptTokens: currentTokens,
-            latestModelKey: currentModelKey,
-            medianTtftMs: 1800,
-            cacheHitRatio: 85,
-            llmCount: 5,
-            errorCount: 0,
-            status: 'fast'
-          }
-        };
-      }
-    };
+    const fakeSpeedStats = makeFakeSpeedStats(() => currentTokens, () => currentModelKey);
 
     const advisor = createContextAdvisor({
       predictor: fakePredictor,
@@ -588,21 +592,7 @@ test('evaluateContextFastPath and advisor.evaluate resolve clearly healthy and c
         throw new Error('should not invoke LLM on fast-path');
       }
     };
-    const fakeSpeedStats = {
-      getStats() {
-        return {
-          summary: {
-            latestPromptTokens: currentTokens,
-            latestModelKey: 'gemini-4-neon-high',
-            medianTtftMs: 1800,
-            cacheHitRatio: 85,
-            llmCount: 5,
-            errorCount: 0,
-            status: 'fast'
-          }
-        };
-      }
-    };
+    const fakeSpeedStats = makeFakeSpeedStats(() => currentTokens);
 
     const runHistoryStore = createRunHistoryStore(join(root, 'data'));
     const advisor = createContextAdvisor({

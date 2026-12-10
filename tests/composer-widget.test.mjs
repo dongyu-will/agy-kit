@@ -66,6 +66,65 @@ function decodeWsFrames(buffer, onFrame) {
   return buffer.subarray(offset);
 }
 
+async function createMockCdpServer({ pageId, url, onCdpMessage }) {
+  const sockets = new Set();
+  const server = createServer((req, res) => {
+    if (req.url === '/json/list') {
+      const addr = server.address();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([
+        {
+          id: pageId,
+          type: 'page',
+          title: 'Antigravity',
+          url,
+          webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/${pageId}`
+        }
+      ]));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  server.on('upgrade', (req, socket) => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+    const key = req.headers['sec-websocket-key'];
+    const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    socket.write([
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+      '',
+      ''
+    ].join('\r\n'));
+
+    let buf = Buffer.alloc(0);
+    socket.on('data', chunk => {
+      buf = decodeWsFrames(Buffer.concat([buf, chunk]), frame => {
+        if (frame.opcode === 0x8) {
+          socket.end();
+          return;
+        }
+        if (frame.opcode !== 0x1) return;
+        const msg = JSON.parse(frame.text);
+        onCdpMessage(msg, socket, payload => socket.write(encodeWsTextFrame(JSON.stringify(payload))));
+      });
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return {
+    port: server.address().port,
+    async close() {
+      for (const s of sockets) s.destroy();
+      await new Promise(resolve => server.close(resolve));
+    }
+  };
+}
+
 test('resolveProjectWorkspaceDirs reads projectResources folderUris and rejects invalid IDs', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-proj-ws-'));
   try {
@@ -157,103 +216,62 @@ test('devToolsPortFile, isHubTarget, and buildInjectedSource behave deterministi
 
 test('startCdpHost discovers mock hub target, injects script, and round-trips binding calls', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-cdp-host-'));
-  let server = null;
+  let cdp = null;
   let host = null;
-  const sockets = new Set();
 
   try {
     const cdpMethods = [];
     const evalExpressions = [];
 
-    server = createServer((req, res) => {
-      if (req.url === '/json/list') {
-        const addr = server.address();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify([
-          {
-            id: 'page-1',
-            type: 'page',
-            title: 'Antigravity',
-            url: 'https://127.0.0.1:443/c/conv-mock-1',
-            webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/page-1`
-          }
-        ]));
-        return;
+    cdp = await createMockCdpServer({
+      pageId: 'page-1',
+      url: 'https://127.0.0.1:443/c/conv-mock-1',
+      onCdpMessage(msg, _socket, send) {
+        cdpMethods.push(msg.method);
+        if (msg.method === 'Runtime.evaluate') {
+          evalExpressions.push(msg.params?.expression || '');
+        }
+        let result = {};
+        if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
+          result = { identifier: 'script-1' };
+        } else if (msg.method === 'Page.getFrameTree') {
+          result = { frameTree: { frame: { id: 'frame-main' } } };
+        } else if (msg.method === 'Runtime.evaluate' && String(msg.params?.expression || '').includes('__agyKit?.status?.()')) {
+          result = { result: { value: { healthy: true, bundleHash: buildInjectedSource().bundleHash, mountedButtons: 1 } } };
+        }
+        send({ id: msg.id, result });
+
+        if (msg.method === 'Runtime.evaluate' && String(msg.params?.expression || '').includes('__agyKit?.status?.()')) {
+          send({
+            method: 'Runtime.executionContextCreated',
+            params: { context: { id: 1, origin: 'https://127.0.0.1', auxData: { isDefault: true, frameId: 'frame-main' } } }
+          });
+          send({
+            method: 'Runtime.executionContextCreated',
+            params: { context: { id: 2, origin: 'https://evil.example.com', auxData: { isDefault: true, frameId: 'frame-sub' } } }
+          });
+          send({
+            method: 'Runtime.bindingCalled',
+            params: {
+              name: '__agyKitBridge',
+              executionContextId: 2,
+              payload: JSON.stringify({ id: 'sg-bad', action: 'context.handoff.create', params: { conversationId: 'conv-mock-1', prompt: 'hijack' } })
+            }
+          });
+          send({
+            method: 'Runtime.bindingCalled',
+            params: {
+              name: '__agyKitBridge',
+              executionContextId: 1,
+              payload: JSON.stringify({ id: 'sg-1', action: 'skills.list', params: { conversationId: 'conv-mock-1' } })
+            }
+          });
+        }
       }
-      res.writeHead(404);
-      res.end();
     });
 
-    server.on('upgrade', (req, socket) => {
-      sockets.add(socket);
-      socket.on('close', () => sockets.delete(socket));
-      const key = req.headers['sec-websocket-key'];
-      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
-      socket.write([
-        'HTTP/1.1 101 Switching Protocols',
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Accept: ${accept}`,
-        '',
-        ''
-      ].join('\r\n'));
-
-      let buf = Buffer.alloc(0);
-      socket.on('data', chunk => {
-        buf = decodeWsFrames(Buffer.concat([buf, chunk]), frame => {
-          if (frame.opcode === 0x8) {
-            socket.end();
-            return;
-          }
-          if (frame.opcode !== 0x1) return;
-          const msg = JSON.parse(frame.text);
-          cdpMethods.push(msg.method);
-          if (msg.method === 'Runtime.evaluate') {
-            evalExpressions.push(msg.params?.expression || '');
-          }
-          let result = {};
-          if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
-            result = { identifier: 'script-1' };
-          } else if (msg.method === 'Page.getFrameTree') {
-            result = { frameTree: { frame: { id: 'frame-main' } } };
-          } else if (msg.method === 'Runtime.evaluate' && String(msg.params?.expression || '').includes('__agyKit?.status?.()')) {
-            result = { result: { value: { healthy: true, bundleHash: buildInjectedSource().bundleHash, mountedButtons: 1 } } };
-          }
-          socket.write(encodeWsTextFrame(JSON.stringify({ id: msg.id, result })));
-
-          if (msg.method === 'Runtime.evaluate' && String(msg.params?.expression || '').includes('__agyKit?.status?.()')) {
-            socket.write(encodeWsTextFrame(JSON.stringify({
-              method: 'Runtime.executionContextCreated',
-              params: { context: { id: 1, origin: 'https://127.0.0.1', auxData: { isDefault: true, frameId: 'frame-main' } } }
-            })));
-            socket.write(encodeWsTextFrame(JSON.stringify({
-              method: 'Runtime.executionContextCreated',
-              params: { context: { id: 2, origin: 'https://evil.example.com', auxData: { isDefault: true, frameId: 'frame-sub' } } }
-            })));
-            socket.write(encodeWsTextFrame(JSON.stringify({
-              method: 'Runtime.bindingCalled',
-              params: {
-                name: '__agyKitBridge',
-                executionContextId: 2,
-                payload: JSON.stringify({ id: 'sg-bad', action: 'context.handoff.create', params: { conversationId: 'conv-mock-1', prompt: 'hijack' } })
-              }
-            })));
-            socket.write(encodeWsTextFrame(JSON.stringify({
-              method: 'Runtime.bindingCalled',
-              params: {
-                name: '__agyKitBridge',
-                executionContextId: 1,
-                payload: JSON.stringify({ id: 'sg-1', action: 'skills.list', params: { conversationId: 'conv-mock-1' } })
-              }
-            })));
-          }
-        });
-      });
-    });
-
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const portFile = join(dir, 'DevToolsActivePort');
-    writeFileSync(portFile, `${server.address().port}\n/devtools/browser/mock\n`, 'utf8');
+    writeFileSync(portFile, `${cdp.port}\n/devtools/browser/mock\n`, 'utf8');
 
     const bridgeRequests = [];
     host = startCdpHost({
@@ -279,8 +297,7 @@ test('startCdpHost discovers mock hub target, injects script, and round-trips bi
     assert.equal(evalExpressions.some(e => e.includes('resolveBridge') && e.includes('sg-1')), true);
   } finally {
     if (host) await host.stop();
-    for (const s of sockets) s.destroy();
-    if (server) await new Promise(resolve => server.close(resolve));
+    if (cdp) await cdp.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -299,71 +316,30 @@ test('startCdpHost validates native-composer-widget.mjs on reinject and preserve
 }\n`;
   writeFileSync(widgetPath, makeWidget('v1-hot'), 'utf8');
 
-  let server = null;
+  let cdp = null;
   let host = null;
-  const sockets = new Set();
   const evalExpressions = [];
 
   try {
-    server = createServer((req, res) => {
-      if (req.url === '/json/list') {
-        const addr = server.address();
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify([
-          {
-            id: 'page-hot',
-            type: 'page',
-            title: 'Antigravity',
-            url: 'https://127.0.0.1:443/c/conv-hot-1',
-            webSocketDebuggerUrl: `ws://127.0.0.1:${addr.port}/devtools/page/page-hot`
-          }
-        ]));
-        return;
+    cdp = await createMockCdpServer({
+      pageId: 'page-hot',
+      url: 'https://127.0.0.1:443/c/conv-hot-1',
+      onCdpMessage(msg, _socket, send) {
+        if (msg.method === 'Runtime.evaluate') {
+          evalExpressions.push(msg.params?.expression || '');
+        }
+        let result = {};
+        if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
+          result = { identifier: 'script-hot' };
+        } else if (msg.method === 'Runtime.evaluate' && String(msg.params?.expression || '').includes('status?.()')) {
+          result = { result: { value: { healthy: true, bundleHash: host?.getHealth().bundleHash || '' } } };
+        }
+        send({ id: msg.id, result });
       }
-      res.writeHead(404);
-      res.end();
     });
 
-    server.on('upgrade', (req, socket) => {
-      sockets.add(socket);
-      socket.on('close', () => sockets.delete(socket));
-      const key = req.headers['sec-websocket-key'];
-      const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
-      socket.write([
-        'HTTP/1.1 101 Switching Protocols',
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Accept: ${accept}`,
-        '',
-        ''
-      ].join('\r\n'));
-
-      let buf = Buffer.alloc(0);
-      socket.on('data', chunk => {
-        buf = decodeWsFrames(Buffer.concat([buf, chunk]), frame => {
-          if (frame.opcode === 0x8) {
-            socket.end();
-            return;
-          }
-          if (frame.opcode !== 0x1) return;
-          const msg = JSON.parse(frame.text);
-          if (msg.method === 'Runtime.evaluate') {
-            evalExpressions.push(msg.params?.expression || '');
-          }
-          let result = {};
-          if (msg.method === 'Page.addScriptToEvaluateOnNewDocument') {
-            result = { identifier: 'script-hot' };
-          } else if (msg.method === 'Runtime.evaluate' && String(msg.params?.expression || '').includes('status?.()')) {
-            result = { result: { value: { healthy: true, bundleHash: host?.getHealth().bundleHash || '' } } };
-          }
-          socket.write(encodeWsTextFrame(JSON.stringify({ id: msg.id, result })));
-        });
-      });
-    });
-
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const portFile = join(dir, 'DevToolsActivePort');
-    writeFileSync(portFile, `${server.address().port}\n/devtools/browser/mock\n`, 'utf8');
+    writeFileSync(portFile, `${cdp.port}\n/devtools/browser/mock\n`, 'utf8');
 
     host = startCdpHost({
       version: '0.1.0',
@@ -390,8 +366,7 @@ test('startCdpHost validates native-composer-widget.mjs on reinject and preserve
     assert.equal(evalExpressions.some(e => e.includes('v2-hot')), true);
   } finally {
     if (host) await host.stop();
-    for (const s of sockets) s.destroy();
-    if (server) await new Promise(resolve => server.close(resolve));
+    if (cdp) await cdp.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -474,6 +449,143 @@ test('createComposerSkillWidget renders headerless native popover and delegates 
 
 test('createComposerSkillWidget preserves scroll position across polls, background auto-predict, and async refreshes', async () => {
   const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
+  const dom = createWidgetTestDom('/c/conv-scroll-1');
+  let widget = null;
+  try {
+    const pollCb = () => dom.getPollCb()?.();
+
+    const cachedPred = {
+      updatedAt: '2026-12-04T00:00:00.000Z',
+      transcriptSignature: 'sig-1',
+      stage: '排查问题',
+      predictions: [{ name: 'skill-a', displayTitle: 'Skill A', confidence: 'high', reason: '理由', prompt: '/skill-a' }]
+    };
+
+    let statusReply = {
+      ok: true,
+      hasTranscript: true,
+      readyForAutoPredict: true,
+      transcriptSignature: 'sig-1',
+      stale: false,
+      busyReason: 'unknown_state',
+      settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: true },
+      cachedPrediction: cachedPred
+    };
+
+    const pendingPredictRun = [];
+
+    widget = createComposerSkillWidget({
+      bundleHash: 'v-scroll',
+      bridgeCall(raw) {
+        const req = JSON.parse(raw);
+        if (req.action === 'predict.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, statusReply));
+        } else if (req.action === 'predict.run') {
+          pendingPredictRun.push(req);
+        }
+      }
+    });
+
+    await new Promise(r => setTimeout(r, 10));
+    document.querySelector('.agy-sg-trigger').click();
+    await new Promise(r => setTimeout(r, 10));
+
+    let pop = document.getElementById('agy-skill-guide-popover');
+    const predBody1 = pop.querySelector('.agy-sg-pop-body');
+    predBody1.scrollTop = 180;
+
+    // 1. Unchanged predict.status on 5s poll (even if busyReason changes while stale === false) keeps exact same body node & scrollTop
+    statusReply = { ...statusReply, busyReason: 'running' };
+    pollCb();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(pop.querySelector('.agy-sg-pop-body'), predBody1);
+    assert.equal(predBody1.scrollTop, 180);
+
+    // 1b. Manual predict.run returning { ...record, fromCache: false } followed by predict.status without fromCache preserves body node
+    pop.querySelector('[data-sg-predict-run="true"]').click();
+    const manualRun = pendingPredictRun.shift();
+    const runRecord = {
+      ...cachedPred,
+      updatedAt: '2026-12-04T00:01:00.000Z',
+      fromCache: false
+    };
+    const { fromCache: _drop, ...cachedNoFromCache } = runRecord;
+    statusReply = { ...statusReply, cachedPrediction: cachedNoFromCache };
+    widget.resolveBridge(manualRun.id, { ok: true, prediction: runRecord });
+    await new Promise(r => setTimeout(r, 10));
+    const predBodyAfterRun = pop.querySelector('.agy-sg-pop-body');
+    predBodyAfterRun.scrollTop = 180;
+    pollCb();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(pop.querySelector('.agy-sg-pop-body'), predBodyAfterRun);
+    assert.equal(predBodyAfterRun.scrollTop, 180);
+
+    // 2. Changed predict.status (stale: true) updates view AND preserves scrollTop
+    statusReply = {
+      ...statusReply,
+      stale: true,
+      busyReason: 'running'
+    };
+    pollCb();
+    await new Promise(r => setTimeout(r, 10));
+    const predBody2 = pop.querySelector('.agy-sg-pop-body');
+    assert.notEqual(predBody2, predBodyAfterRun);
+    assert.equal(predBody2.scrollTop, 180);
+    assert.equal(pop.querySelector('.agy-sg-predict-bar .agy-sg-tag.warn')?.textContent, '对话进行中');
+    assert.equal(pop.querySelector('.agy-sg-stage-row'), null);
+    assert.equal(pop.querySelector('.agy-sg-prompt'), null);
+    assert.equal(pop.querySelector('.agy-sg-card')?.tagName, 'BUTTON');
+
+    // 2b. Clicking a predicted skill card reports adoption with runId and skillId
+    const adoptCalls = [];
+    const adoptDom = createWidgetTestDom('/c/conv-adopt');
+    let adoptWidget = null;
+    try {
+      adoptWidget = createComposerSkillWidget({
+        bundleHash: 'v-adopt',
+        bridgeCall(raw) {
+          const req = JSON.parse(raw);
+          if (req.action === 'predict.status') {
+            queueMicrotask(() => adoptWidget.resolveBridge(req.id, {
+              ok: true,
+              hasTranscript: true,
+              readyForAutoPredict: false,
+              transcriptSignature: 'sig-adopt',
+              settings: { autoPredict: false, autoContextAdvice: false },
+              cachedPrediction: {
+                transcriptSignature: 'sig-adopt',
+                runId: 'run_adopt_1',
+                predictions: [{ id: 'global:demo', name: 'demo', displayTitle: '演示 Skill', slashCommand: '/demo', confidence: 'high', reason: '合适', prompt: '/demo test' }]
+              }
+            }));
+          } else if (req.action === 'predict.history.adopt') {
+            adoptCalls.push(req.params);
+            queueMicrotask(() => adoptWidget.resolveBridge(req.id, { ok: true, adopted: true }));
+          }
+        }
+      });
+      await new Promise(r => setTimeout(r, 10));
+      document.querySelector('.agy-sg-trigger').click();
+      await new Promise(r => setTimeout(r, 10));
+      const adoptCard = document.getElementById('agy-skill-guide-popover')?.querySelector('.agy-sg-card');
+      assert.ok(adoptCard);
+      adoptCard.click();
+      await new Promise(r => setTimeout(r, 10));
+      assert.deepEqual(adoptCalls, [{
+        runId: 'run_adopt_1',
+        conversationId: 'conv-adopt',
+        skillId: 'global:demo',
+        skillName: '演示 Skill'
+      }]);
+    } finally {
+      adoptDom.restore(adoptWidget);
+    }
+  } finally {
+    dom.restore(widget);
+  }
+});
+
+function createWidgetTestDom(pathname = '/c/conv-A') {
   const saved = {
     document: globalThis.document,
     window: globalThis.window,
@@ -484,7 +596,7 @@ test('createComposerSkillWidget preserves scroll position across polls, backgrou
     hotState: globalThis.__agySkillGuideHotState
   };
 
-  const docState = { activeElement: null };
+  const docState = { activeElement: null, head: null, body: null };
 
   class MockEl {
     constructor(tag) {
@@ -575,13 +687,8 @@ test('createComposerSkillWidget preserves scroll position across polls, backgrou
     dispatch(t, ev = {}) {
       for (const fn of (this.listeners.get(t) || [])) fn({ target: this, stopPropagation() {}, ...ev });
     }
-    click() {
-      if (this.disabled) return;
-      this.dispatch('click');
-    }
-    focus() {
-      docState.activeElement = this;
-    }
+    click() { if (!this.disabled) this.dispatch('click'); }
+    focus() { docState.activeElement = this; }
     setSelectionRange(start, end, direction = 'none') {
       this.selectionStart = Math.max(0, Math.min(this._value.length, start));
       this.selectionEnd = Math.max(0, Math.min(this._value.length, end));
@@ -590,307 +697,6 @@ test('createComposerSkillWidget preserves scroll position across polls, backgrou
     getBoundingClientRect() { return { left: 20, top: 400, right: 300, bottom: 440, width: 280, height: 40 }; }
     matches(sel) {
       if (sel === '*') return true;
-      if (sel.startsWith('.')) {
-        return sel.slice(1).split('.').every(c => this.classList.contains(c));
-      }
-      const m = sel.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/);
-      return m ? (m[2] === undefined ? this.attrs.has(m[1]) : this.attrs.get(m[1]) === m[2]) : false;
-    }
-    closest(sel) {
-      for (let c = this; c; c = c.parentElement) if (c.matches(sel)) return c;
-      return null;
-    }
-    querySelectorAll(sel) {
-      const parts = sel.trim().split(/\s+/);
-      const out = [];
-      const walk = n => {
-        for (const c of n.children) {
-          if (parts.length === 1 ? c.matches(parts[0]) : (c.matches(parts[1]) && c.parentElement?.closest(parts[0]))) out.push(c);
-          walk(c);
-        }
-      };
-      walk(this);
-      return out;
-    }
-    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  }
-
-  let widget = null;
-  try {
-    const head = new MockEl('head');
-    const body = new MockEl('body');
-    docState.head = head;
-    docState.body = body;
-    const card = new MockEl('div'); card.className = 'surface-composer-card';
-    const bar = new MockEl('div');
-    const trigger = new MockEl('button'); trigger.setAttribute('data-testid', 'model-selector-trigger');
-    bar.appendChild(trigger); card.appendChild(bar); body.appendChild(card);
-
-    globalThis.document = {
-      head,
-      body,
-      visibilityState: 'visible',
-      get activeElement() { return docState.activeElement; },
-      createElement: t => new MockEl(t),
-      createTextNode: t => { const e = new MockEl('#text'); e.textContent = t; return e; },
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener() {},
-      removeEventListener() {}
-    };
-    globalThis.window = { innerWidth: 1000, innerHeight: 800, addEventListener() {}, removeEventListener() {} };
-    globalThis.location = { pathname: '/c/conv-scroll-1' };
-    globalThis.getComputedStyle = () => ({ display: 'flex' });
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
-    let pollCb = null;
-    const origSetInterval = saved.setInterval;
-    globalThis.setInterval = (fn, ms) => {
-      if (ms === 5000) { pollCb = fn; return 999; }
-      return origSetInterval(fn, ms);
-    };
-
-    const cachedPred = {
-      updatedAt: '2026-12-04T00:00:00.000Z',
-      transcriptSignature: 'sig-1',
-      stage: '排查问题',
-      predictions: [{ name: 'skill-a', displayTitle: 'Skill A', confidence: 'high', reason: '理由', prompt: '/skill-a' }]
-    };
-
-    let statusReply = {
-      ok: true,
-      hasTranscript: true,
-      readyForAutoPredict: true,
-      transcriptSignature: 'sig-1',
-      stale: false,
-      busyReason: 'unknown_state',
-      settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: true },
-      cachedPrediction: cachedPred
-    };
-
-    const pendingSkills = [];
-    const pendingPredictRun = [];
-    const pendingGuides = [];
-
-    widget = createComposerSkillWidget({
-      bundleHash: 'v-scroll',
-      bridgeCall(raw) {
-        const req = JSON.parse(raw);
-        if (req.action === 'predict.status') {
-          queueMicrotask(() => widget.resolveBridge(req.id, statusReply));
-        } else if (req.action === 'skills.list') {
-          pendingSkills.push(req);
-        } else if (req.action === 'predict.run') {
-          pendingPredictRun.push(req);
-        } else if (req.action === 'guides.generate') {
-          pendingGuides.push(req);
-        } else if (req.action === 'usage.stats') {
-          queueMicrotask(() => widget.resolveBridge(req.id, {
-            ok: true,
-            summary: { totalUses: 1, uniqueSkills: 1, totalConversations: 1 },
-            ranking: [],
-            recent: []
-          }));
-        }
-      }
-    });
-
-    await new Promise(r => setTimeout(r, 10));
-    document.querySelector('.agy-sg-trigger').click();
-    await new Promise(r => setTimeout(r, 10));
-
-    let pop = document.getElementById('agy-skill-guide-popover');
-    const predBody1 = pop.querySelector('.agy-sg-pop-body');
-    predBody1.scrollTop = 180;
-
-    // 1. Unchanged predict.status on 5s poll (even if busyReason changes while stale === false) keeps exact same body node & scrollTop
-    statusReply = { ...statusReply, busyReason: 'running' };
-    pollCb();
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('.agy-sg-pop-body'), predBody1);
-    assert.equal(predBody1.scrollTop, 180);
-
-    // 1b. Manual predict.run returning { ...record, fromCache: false } followed by predict.status without fromCache preserves body node
-    pop.querySelector('[data-sg-predict-run="true"]').click();
-    const manualRun = pendingPredictRun.shift();
-    const runRecord = {
-      ...cachedPred,
-      updatedAt: '2026-12-04T00:01:00.000Z',
-      fromCache: false
-    };
-    const { fromCache: _drop, ...cachedNoFromCache } = runRecord;
-    statusReply = { ...statusReply, cachedPrediction: cachedNoFromCache };
-    widget.resolveBridge(manualRun.id, { ok: true, prediction: runRecord });
-    await new Promise(r => setTimeout(r, 10));
-    const predBodyAfterRun = pop.querySelector('.agy-sg-pop-body');
-    predBodyAfterRun.scrollTop = 180;
-    pollCb();
-    await new Promise(r => setTimeout(r, 10));
-    assert.equal(pop.querySelector('.agy-sg-pop-body'), predBodyAfterRun);
-    assert.equal(predBodyAfterRun.scrollTop, 180);
-
-    // 2. Changed predict.status (stale: true) updates view AND preserves scrollTop
-    statusReply = {
-      ...statusReply,
-      stale: true,
-      busyReason: 'running'
-    };
-    pollCb();
-    await new Promise(r => setTimeout(r, 10));
-    const predBody2 = pop.querySelector('.agy-sg-pop-body');
-    assert.notEqual(predBody2, predBodyAfterRun);
-    assert.equal(predBody2.scrollTop, 180);
-    assert.equal(pop.querySelector('.agy-sg-predict-bar .agy-sg-tag.warn')?.textContent, '对话进行中');
-    assert.equal(pop.querySelector('.agy-sg-stage-row'), null);
-    assert.equal(pop.querySelector('.agy-sg-prompt'), null);
-    assert.equal(pop.querySelector('.agy-sg-card')?.tagName, 'BUTTON');
-    // 2b. Clicking a predicted skill card reports adoption with runId and skillId
-    const adoptCalls = [];
-    statusReply = {
-      ...statusReply,
-      stale: false,
-      cachedPrediction: {
-        ...cachedNoFromCache,
-        runId: 'run_adopt_1',
-        predictions: [
-          { id: 'global:demo', name: 'demo', displayTitle: '演示 Skill', slashCommand: '/demo', confidence: 'high', reason: '合适', prompt: '/demo test' }
-        ]
-      }
-    };
-    const origBridgeCall = widget;
-    void origBridgeCall;
-    // Test adoption reporting via fresh widget instance with card click
-    const adoptDom = createWidgetTestDom('/c/conv-adopt');
-    let adoptWidget = null;
-    try {
-      adoptWidget = createComposerSkillWidget({
-        bundleHash: 'v-adopt',
-        bridgeCall(raw) {
-          const req = JSON.parse(raw);
-          if (req.action === 'predict.status') {
-            queueMicrotask(() => adoptWidget.resolveBridge(req.id, {
-              ok: true,
-              hasTranscript: true,
-              readyForAutoPredict: false,
-              transcriptSignature: 'sig-adopt',
-              settings: { autoPredict: false, autoContextAdvice: false },
-              cachedPrediction: {
-                transcriptSignature: 'sig-adopt',
-                runId: 'run_adopt_1',
-                predictions: [{ id: 'global:demo', name: 'demo', displayTitle: '演示 Skill', slashCommand: '/demo', confidence: 'high', reason: '合适', prompt: '/demo test' }]
-              }
-            }));
-          } else if (req.action === 'predict.history.adopt') {
-            adoptCalls.push(req.params);
-            queueMicrotask(() => adoptWidget.resolveBridge(req.id, { ok: true, adopted: true }));
-          }
-        }
-      });
-      await new Promise(r => setTimeout(r, 10));
-      document.querySelector('.agy-sg-trigger').click();
-      await new Promise(r => setTimeout(r, 10));
-      const adoptCard = document.getElementById('agy-skill-guide-popover')?.querySelector('.agy-sg-card');
-      assert.ok(adoptCard);
-      adoptCard.click();
-      await new Promise(r => setTimeout(r, 10));
-      assert.deepEqual(adoptCalls, [{
-        runId: 'run_adopt_1',
-        conversationId: 'conv-adopt',
-        skillId: 'global:demo',
-        skillName: '演示 Skill'
-      }]);
-    } finally {
-      adoptDom.restore(adoptWidget);
-    }
-
-    assert.equal(pendingSkills.length, 0);
-    assert.equal(pendingGuides.length, 0);
-  } finally {
-    widget?.dispose();
-    delete globalThis.__agySkillGuideHotState;
-    if (saved.hotState !== undefined) globalThis.__agySkillGuideHotState = saved.hotState;
-    globalThis.document = saved.document;
-    globalThis.window = saved.window;
-    globalThis.location = saved.location;
-    globalThis.getComputedStyle = saved.getComputedStyle;
-    globalThis.MutationObserver = saved.MutationObserver;
-    globalThis.setInterval = saved.setInterval;
-  }
-});
-
-function createWidgetTestDom(pathname = '/c/conv-A') {
-  const saved = {
-    document: globalThis.document,
-    window: globalThis.window,
-    location: globalThis.location,
-    getComputedStyle: globalThis.getComputedStyle,
-    MutationObserver: globalThis.MutationObserver,
-    setInterval: globalThis.setInterval,
-    hotState: globalThis.__agySkillGuideHotState
-  };
-
-  class MockEl {
-    constructor(tag) {
-      this.tagName = tag.toUpperCase();
-      this.children = [];
-      this.parentElement = null;
-      this.attrs = new Map();
-      this.listeners = new Map();
-      this.style = {};
-      this._className = '';
-      this._text = '';
-      this.disabled = false;
-      this.value = '';
-      this.checked = false;
-      this.scrollTop = 0;
-      this.classList = {
-        toggle: (c, f) => {
-          const set = new Set(this._className.split(/\s+/).filter(Boolean));
-          const on = f === undefined ? !set.has(c) : Boolean(f);
-          if (on) set.add(c); else set.delete(c);
-          this._className = [...set].join(' ');
-        },
-        contains: c => this._className.split(/\s+/).includes(c),
-        add: c => this.classList.toggle(c, true),
-        remove: c => this.classList.toggle(c, false)
-      };
-    }
-    get className() { return this._className; }
-    set className(v) { this._className = String(v); }
-    get id() { return this.attrs.get('id') || ''; }
-    set id(v) { this.attrs.set('id', String(v)); }
-    get textContent() { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; }
-    set textContent(v) { for (const c of this.children) c.parentElement = null; this.children = []; this._text = String(v ?? ''); }
-    get isConnected() { return true; }
-    get nextSibling() {
-      const i = this.parentElement?.children.indexOf(this) ?? -1;
-      return i >= 0 ? this.parentElement.children[i + 1] || null : null;
-    }
-    setAttribute(k, v) { this.attrs.set(k, String(v)); }
-    getAttribute(k) { return this.attrs.get(k) ?? null; }
-    appendChild(c) { c.parentElement = this; this.children.push(c); return c; }
-    insertBefore(c, r) {
-      c.parentElement = this;
-      const i = r ? this.children.indexOf(r) : -1;
-      if (i === -1) this.children.push(c); else this.children.splice(i, 0, c);
-      return c;
-    }
-    remove() {
-      if (!this.parentElement) return;
-      this.parentElement.children = this.parentElement.children.filter(c => c !== this);
-      this.parentElement = null;
-    }
-    addEventListener(t, fn) {
-      if (!this.listeners.has(t)) this.listeners.set(t, []);
-      this.listeners.get(t).push(fn);
-    }
-    dispatch(t, ev = {}) {
-      for (const fn of (this.listeners.get(t) || [])) fn({ target: this, stopPropagation() {}, ...ev });
-    }
-    click() { if (!this.disabled) this.dispatch('click'); }
-    getBoundingClientRect() { return { left: 20, top: 400, right: 300, bottom: 440, width: 280, height: 40 }; }
-    matches(sel) {
       if (sel.startsWith('.')) return sel.slice(1).split('.').every(c => this.classList.contains(c));
       const m = sel.match(/^([a-z]+)?\[([^=\]]+)(?:="([^"]*)")?\]$/i);
       if (m) {
@@ -920,6 +726,8 @@ function createWidgetTestDom(pathname = '/c/conv-A') {
 
   const head = new MockEl('head');
   const body = new MockEl('body');
+  docState.head = head;
+  docState.body = body;
   const card = new MockEl('div'); card.className = 'surface-composer-card';
   const bar = new MockEl('div');
   const trigger = new MockEl('button'); trigger.setAttribute('data-testid', 'model-selector-trigger');
@@ -929,11 +737,12 @@ function createWidgetTestDom(pathname = '/c/conv-A') {
     head,
     body,
     visibilityState: 'visible',
+    get activeElement() { return docState.activeElement; },
     createElement: t => new MockEl(t),
     createTextNode: t => { const e = new MockEl('#text'); e.textContent = t; return e; },
     getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-    querySelectorAll: s => body.querySelectorAll(s),
-    querySelector: s => body.querySelector(s),
+    querySelectorAll: s => [...body.querySelectorAll(s), ...head.querySelectorAll(s)],
+    querySelector: s => body.querySelector(s) || head.querySelector(s),
     addEventListener() {},
     removeEventListener() {}
   };
@@ -998,9 +807,7 @@ test('createComposerSkillWidget keeps autoChk synced and isolates in-flight requ
       }
     };
     const pendingUpdates = [];
-    const pendingGuides = [];
     const pendingPredictRun = [];
-    const guidesCalls = [];
 
     widget = createComposerSkillWidget({
       bundleHash: 'v-race',
@@ -1010,21 +817,8 @@ test('createComposerSkillWidget keeps autoChk synced and isolates in-flight requ
           queueMicrotask(() => widget.resolveBridge(req.id, statusByCid[req.params.conversationId]));
         } else if (req.action === 'predict.settings.update') {
           pendingUpdates.push(req);
-        } else if (req.action === 'guides.generate') {
-          guidesCalls.push(req.params);
-          pendingGuides.push(req);
         } else if (req.action === 'predict.run') {
           pendingPredictRun.push(req);
-        } else if (req.action === 'skills.list') {
-          const cid = req.params.conversationId;
-          queueMicrotask(() => widget.resolveBridge(req.id, {
-            ok: true,
-            items: cid === 'conv-B'
-              ? [{ name: 'only-b', displayTitle: 'Only B', source: 'workspace', workspaceName: 'ws-B', displaySummary: 'B', displayPrompts: ['/b'] }]
-              : [{ name: 'only-a', displayTitle: 'Only A', source: 'workspace', workspaceName: 'ws-A', displaySummary: 'A', displayPrompts: ['/a'] }],
-            scope: { workspaces: [{ name: cid === 'conv-B' ? 'ws-B' : 'ws-A', path: `/tmp/${cid}` }] },
-            stats: { pendingEnabled: cid === 'conv-A' ? 2 : 0 }
-          }));
         }
       }
     });
@@ -1096,8 +890,6 @@ test('createComposerSkillWidget keeps autoChk synced and isolates in-flight requ
     });
     await new Promise(r => setTimeout(r, 10));
     assert.equal(pop.querySelectorAll('.agy-sg-card-title').length, 0);
-    assert.equal(pendingGuides.length, 0);
-    assert.equal(guidesCalls.length, 0);
   } finally {
     dom.restore(widget);
   }
@@ -1131,13 +923,6 @@ test('createComposerSkillWidget omits stage text and renders empty recommendatio
               stage: '常规技术问答',
               predictions: []
             }
-          }));
-        } else if (req.action === 'skills.list') {
-          queueMicrotask(() => widget.resolveBridge(req.id, {
-            ok: true,
-            items: [],
-            scope: { workspaces: [] },
-            stats: { pendingEnabled: 0 }
           }));
         }
       }
@@ -1297,13 +1082,6 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
             title: '交接：完成前端验证',
             prompt: '**当前目标**\n接着验证上下文卡片 UI。'
           }));
-        } else if (req.action === 'skills.list') {
-          queueMicrotask(() => widget.resolveBridge(req.id, {
-            ok: true,
-            items: [],
-            scope: { workspaces: [] },
-            stats: { pendingEnabled: 0 }
-          }));
         }
       }
     });
@@ -1394,13 +1172,6 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
                 shouldSurface: true,
                 updatedAt: '2026-12-09T01:00:00.000Z'
               }
-            }));
-          } else if (req.action === 'skills.list') {
-            queueMicrotask(() => staleWidget.resolveBridge(req.id, {
-              ok: true,
-              items: [],
-              scope: { workspaces: [] },
-              stats: { pendingEnabled: 0 }
             }));
           }
         }
@@ -1504,13 +1275,6 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
                 prompt: '生成的交接摘要内容'
               }));
             }
-          } else if (req.action === 'skills.list') {
-            queueMicrotask(() => draftWidget.resolveBridge(req.id, {
-              ok: true,
-              items: [],
-              scope: { workspaces: [] },
-              stats: { pendingEnabled: 0 }
-            }));
           }
         }
       });
@@ -2102,13 +1866,6 @@ test('createComposerSkillWidget navigates handoff conversations via SPA router o
               conversationId: newId,
               url: `/c/${newId}`,
               title: 'SPA Handoff'
-            }));
-          } else if (req.action === 'skills.list') {
-            queueMicrotask(() => widget.resolveBridge(req.id, {
-              ok: true,
-              items: [],
-              scope: { workspaces: [] },
-              stats: { pendingEnabled: 0 }
             }));
           }
         }

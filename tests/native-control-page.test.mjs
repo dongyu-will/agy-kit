@@ -232,18 +232,88 @@ function makeMockDom() {
   return { root, head, body, MockEl, docListeners, docState, scrollCalls };
 }
 
-test('createControlPageWidget mounts nav after plugins, opens standalone page, toggles settings, and auto-closes', async () => {
+function setupControlPageTest({ pathname = '/', withSheet = true, copiedTexts = null } = {}) {
   const saved = {
     document: globalThis.document,
     location: globalThis.location,
     MutationObserver: globalThis.MutationObserver,
     hot: globalThis.__agyControlPageHotState
   };
+  const origNavDesc = copiedTexts ? Object.getOwnPropertyDescriptor(globalThis, 'navigator') : null;
+  const dom = makeMockDom();
+  const { root, head, body, MockEl, docListeners, docState } = dom;
+  let sheet = null;
+  if (withSheet) {
+    sheet = new MockEl('div');
+    sheet.className = 'agy-sheet';
+    body.appendChild(sheet);
+  }
+  if (copiedTexts) {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { clipboard: { writeText: async txt => { copiedTexts.push(txt); } } }
+    });
+  }
 
-  let widget = null;
-  let restored = null;
+  globalThis.document = {
+    documentElement: root,
+    head,
+    body,
+    visibilityState: 'visible',
+    get activeElement() { return docState.activeElement; },
+    createElement: t => new MockEl(t),
+    getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
+    querySelectorAll: s => root.querySelectorAll(s),
+    querySelector: s => root.querySelector(s),
+    addEventListener(t, fn) {
+      if (!docListeners.has(t)) docListeners.set(t, []);
+      docListeners.get(t).push(fn);
+    },
+    removeEventListener(t, fn) {
+      const list = docListeners.get(t) || [];
+      docListeners.set(t, list.filter(f => f !== fn));
+    }
+  };
+  globalThis.location = { pathname };
+  globalThis.MutationObserver = class { observe() {} disconnect() {} };
+
+  const widgets = [];
+  const createWidget = (opts = {}) => {
+    const defaults = {
+      'kit.state': () => ({ ok: true, settings: { enabled: true }, health: { connected: true, connectionState: 'connected', windowCount: 1 }, launch: {} }),
+      'speed.stats': () => ({ ok: true, summary: { llmCount: 0 }, buckets: [], models: [] }),
+      'skills.list': () => ({ ok: true, items: [], stats: { pendingEnabled: 0 } }),
+      'usage.stats': () => ({ ok: true, summary: { totalUses: 0, uniqueSkills: 0, totalConversations: 0 }, ranking: [], recent: [] })
+    };
+    const userBridge = opts.callBridge;
+    const w = createControlPageWidget({
+      version: '0.1.0',
+      ...opts,
+      callBridge: async (action, params) => {
+        if (userBridge) {
+          const res = await userBridge(action, params);
+          if (res !== undefined) return res;
+        }
+        return defaults[action]?.() ?? { ok: true };
+      }
+    });
+    widgets.push(w);
+    return w;
+  };
+  const cleanup = () => {
+    for (const w of widgets) w?.dispose({ preserveHotState: false });
+    if (copiedTexts) {
+      if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
+      else delete globalThis.navigator;
+    }
+    Object.assign(globalThis, saved);
+  };
+  return { ...dom, sheet, createWidget, cleanup };
+}
+
+test('createControlPageWidget mounts nav after plugins, opens standalone page, toggles settings, and auto-closes', async () => {
+  const { root, head, body, sheet, MockEl, docListeners, createWidget, cleanup } = setupControlPageTest({ pathname: '/c/conv-1' });
   try {
-    const { root, head, body, MockEl, docListeners } = makeMockDom();
     const nav = new MockEl('nav');
     nav.setAttribute('role', 'navigation');
     const navItems = new MockEl('div');
@@ -259,33 +329,7 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
     navItems.appendChild(autoLink);
     navItems.appendChild(pluginsRow);
     nav.appendChild(navItems);
-
-    const sheet = new MockEl('div');
-    sheet.className = 'agy-sheet';
-
-    body.appendChild(nav);
-    body.appendChild(sheet);
-
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener(t, fn) {
-        if (!docListeners.has(t)) docListeners.set(t, []);
-        docListeners.get(t).push(fn);
-      },
-      removeEventListener(t, fn) {
-        const list = docListeners.get(t) || [];
-        docListeners.set(t, list.filter(f => f !== fn));
-      }
-    };
-    globalThis.location = { pathname: '/c/conv-1' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
+    body.insertBefore(nav, sheet);
 
     const settings = {
       enabled: true,
@@ -300,8 +344,7 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
     const optionUpdates = [];
     let terminalPageOpened = 0;
 
-    widget = createControlPageWidget({
-      version: '0.1.0',
+    const widget = createWidget({
       bundleHash: 'abc12345',
       onOptionsUpdated: next => optionUpdates.push(next),
       onOpenTerminalPage: () => { terminalPageOpened += 1; },
@@ -528,8 +571,7 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
     assert.equal(sheet.querySelector('[data-agy-control-page="true"]'), null);
     assert.equal(navItems.children.length, 2);
 
-    restored = createControlPageWidget({
-      version: '0.1.0',
+    const restored = createWidget({
       bundleHash: 'def67890',
       callBridge: async () => ({ ok: true, found: false, settings, health: { connected: true, connectionState: 'connected', windowCount: 1 } })
     });
@@ -544,22 +586,13 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
     assert.equal(root.getAttribute('data-agy-control-page-open'), null);
     assert.equal(head.querySelector('#agy-control-page-style'), null);
   } finally {
-    widget?.dispose({ preserveHotState: false });
-    restored?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget falls back to automations link when plugins link is absent', () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver
-  };
-
-  let widget = null;
+  const { body, MockEl, createWidget, cleanup } = setupControlPageTest({ withSheet: false });
   try {
-    const { root, head, body, MockEl } = makeMockDom();
     const navItems = new MockEl('div');
     navItems.setAttribute('data-testid', 'sidebar-navigation-items');
     const autoLink = new MockEl('a');
@@ -570,45 +603,18 @@ test('createControlPageWidget falls back to automations link when plugins link i
     navItems.appendChild(trailingLink);
     body.appendChild(navItems);
 
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener() {},
-      removeEventListener() {}
-    };
-    globalThis.location = { pathname: '/' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
-    widget = createControlPageWidget({
-      version: '0.1.0',
-      bundleHash: 'hash',
-      callBridge: async () => ({ ok: true })
-    });
+    createWidget({ bundleHash: 'hash' });
 
     assert.equal(navItems.children.length, 3);
     assert.equal(navItems.children[1].getAttribute('data-agy-control-nav'), 'true');
   } finally {
-    widget?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget mounts inside inner list container directly after plugins link', () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver
-  };
-
-  let widget = null;
+  const { body, MockEl, createWidget, cleanup } = setupControlPageTest({ withSheet: false });
   try {
-    const { root, head, body, MockEl } = makeMockDom();
     const navItems = new MockEl('div');
     navItems.setAttribute('data-testid', 'sidebar-navigation-items');
     const innerList = new MockEl('div');
@@ -622,46 +628,19 @@ test('createControlPageWidget mounts inside inner list container directly after 
     navItems.appendChild(innerList);
     body.appendChild(navItems);
 
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener() {},
-      removeEventListener() {}
-    };
-    globalThis.location = { pathname: '/' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
-    widget = createControlPageWidget({
-      version: '0.1.0',
-      bundleHash: 'hash-inner',
-      callBridge: async () => ({ ok: true })
-    });
+    createWidget({ bundleHash: 'hash-inner' });
 
     assert.equal(navItems.children.length, 1);
     assert.equal(innerList.children.length, 3);
     assert.equal(innerList.children[2].getAttribute('data-agy-control-nav'), 'true');
   } finally {
-    widget?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget falls back to v2.39 automations button when links are absent', () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver
-  };
-
-  let widget = null;
+  const { body, MockEl, createWidget, cleanup } = setupControlPageTest({ withSheet: false });
   try {
-    const { root, head, body, MockEl } = makeMockDom();
     const navItems = new MockEl('div');
     navItems.setAttribute('data-testid', 'sidebar-navigation-items');
     const autoBtn = new MockEl('button');
@@ -672,83 +651,23 @@ test('createControlPageWidget falls back to v2.39 automations button when links 
     navItems.appendChild(trailingBtn);
     body.appendChild(navItems);
 
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener() {},
-      removeEventListener() {}
-    };
-    globalThis.location = { pathname: '/' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
-    widget = createControlPageWidget({
-      version: '0.1.0',
-      bundleHash: 'hash-v239',
-      callBridge: async () => ({ ok: true })
-    });
+    createWidget({ bundleHash: 'hash-v239' });
 
     assert.equal(navItems.children.length, 3);
     assert.equal(navItems.children[1].getAttribute('data-agy-control-nav'), 'true');
   } finally {
-    widget?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget renders full-width Skill card with action count, background collapse, search focus preservation, translation, and copy toast', async () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver,
-    hot: globalThis.__agyControlPageHotState
-  };
-  const origNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const copiedTexts = [];
+  const { sheet, docState, createWidget, cleanup } = setupControlPageTest({
+    pathname: '/c/conv-skills-cp',
+    copiedTexts
+  });
 
-  let widget = null;
   try {
-    const { root, head, body, MockEl, docListeners, docState, scrollCalls } = makeMockDom();
-    const sheet = new MockEl('div');
-    sheet.className = 'agy-sheet';
-    body.appendChild(sheet);
-
-    const copiedTexts = [];
-    Object.defineProperty(globalThis, 'navigator', {
-      configurable: true,
-      value: {
-        clipboard: {
-          writeText: async txt => { copiedTexts.push(txt); }
-        }
-      }
-    });
-
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      get activeElement() { return docState.activeElement; },
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener(t, fn) {
-        if (!docListeners.has(t)) docListeners.set(t, []);
-        docListeners.get(t).push(fn);
-      },
-      removeEventListener(t, fn) {
-        const list = docListeners.get(t) || [];
-        docListeners.set(t, list.filter(f => f !== fn));
-      }
-    };
-    globalThis.location = { pathname: '/c/conv-skills-cp' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
     let skillsItems = [
       {
         name: 'pstack-architect',
@@ -795,8 +714,7 @@ test('createControlPageWidget renders full-width Skill card with action count, b
     ];
     const guidesCalls = [];
 
-    widget = createControlPageWidget({
-      version: '0.1.0',
+    const widget = createWidget({
       bundleHash: 'skills-cp-1',
       callBridge: async (action, params) => {
         if (action === 'kit.state') {
@@ -807,9 +725,6 @@ test('createControlPageWidget renders full-width Skill card with action count, b
             launch: {}
           };
         }
-        if (action === 'speed.stats') {
-          return { ok: true, summary: { totalReplies: 0 }, bins: [], byModel: [], recentAnomalies: [] };
-        }
         if (action === 'skills.list') {
           return { ok: true, items: skillsItems, stats: { pendingEnabled: 1 } };
         }
@@ -818,9 +733,7 @@ test('createControlPageWidget renders full-width Skill card with action count, b
           skillsItems = skillsItems.map(it => it.name === 'pstack-architect' ? { ...it, displayTitle: '架构设计（已翻译）' } : it);
           return { ok: true, items: skillsItems, stats: { pendingEnabled: 0 }, remainingPending: 0, generatedCount: 1 };
         }
-        if (action === 'usage.stats') {
-          return { ok: true, summary: { totalUses: 0, uniqueSkills: 0, totalConversations: 0 }, ranking: [], recent: [] };
-        }
+        if (action === 'speed.stats' || action === 'usage.stats') return undefined;
         return { ok: false };
       }
     });
@@ -872,76 +785,24 @@ test('createControlPageWidget renders full-width Skill card with action count, b
     assert.deepEqual(copiedTexts, ['/pstack-architect']);
     assert.match(sheet.querySelector('[data-testid="agy-kit-page-msg"]').textContent, /已复制：\/pstack-architect/);
   } finally {
-    widget?.dispose({ preserveHotState: false });
-    if (origNavDesc) Object.defineProperty(globalThis, 'navigator', origNavDesc);
-    else delete globalThis.navigator;
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget Skill usage tab handles rapid filter switches without races and restores hot skillsTab', async () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver,
-    hot: globalThis.__agyControlPageHotState
-  };
-
-  let widget1 = null;
-  let widget2 = null;
+  const { sheet, createWidget, cleanup } = setupControlPageTest({ pathname: '/c/conv-usage-cp' });
   try {
-    const { root, head, body, MockEl, docListeners, scrollCalls } = makeMockDom();
-    const sheet = new MockEl('div');
-    sheet.className = 'agy-sheet';
-    body.appendChild(sheet);
-
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener(t, fn) {
-        if (!docListeners.has(t)) docListeners.set(t, []);
-        docListeners.get(t).push(fn);
-      },
-      removeEventListener(t, fn) {
-        const list = docListeners.get(t) || [];
-        docListeners.set(t, list.filter(f => f !== fn));
-      }
-    };
-    globalThis.location = { pathname: '/c/conv-usage-cp' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
     const usageResolvers = [];
     const usageRequests = [];
 
-    widget1 = createControlPageWidget({
-      version: '0.1.0',
+    const widget1 = createWidget({
       bundleHash: 'usage-cp-1',
       callBridge: (action, params) => {
-        if (action === 'kit.state') {
-          return Promise.resolve({
-            ok: true,
-            settings: { enabled: true },
-            health: { connected: true, connectionState: 'connected', windowCount: 1 },
-            launch: {}
-          });
-        }
-        if (action === 'speed.stats') {
-          return Promise.resolve({ ok: true, summary: { totalReplies: 0 }, bins: [], byModel: [], recentAnomalies: [] });
-        }
-        if (action === 'skills.list') {
-          return Promise.resolve({ ok: true, items: [], stats: { pendingEnabled: 0 } });
-        }
         if (action === 'usage.stats') {
           usageRequests.push(params);
           return new Promise(resolve => { usageResolvers.push(resolve); });
         }
-        return Promise.resolve({ ok: false });
+        return undefined;
       }
     });
 
@@ -986,20 +847,13 @@ test('createControlPageWidget Skill usage tab handles rapid filter switches with
 
     // Hot-state restore preserves open state and activeSection ('usage')
     widget1.dispose({ preserveHotState: true });
-    widget2 = createControlPageWidget({
-      version: '0.1.0',
+    const widget2 = createWidget({
       bundleHash: 'usage-cp-2',
       callBridge: async action => {
-        if (action === 'kit.state') {
-          return { ok: true, settings: { enabled: true }, health: { connected: true, connectionState: 'connected', windowCount: 1 }, launch: {} };
-        }
         if (action === 'usage.stats') {
           return { ok: true, summary: { totalUses: 4, uniqueSkills: 2, totalConversations: 1 }, ranking: [], recent: [] };
         }
-        if (action === 'skills.list') {
-          return { ok: true, items: [], stats: { pendingEnabled: 0 } };
-        }
-        return { ok: true };
+        return undefined;
       }
     });
     await new Promise(r => setTimeout(r, 15));
@@ -1009,48 +863,13 @@ test('createControlPageWidget Skill usage tab handles rapid filter switches with
     assert.equal(sheet.querySelector('[data-cp-section="usage"]').getAttribute('aria-selected'), 'true');
     assert.deepEqual(card2.querySelectorAll('.agy-cp-usage-kpis .agy-cp-kpi-val').map(k => k.textContent), ['4', '2', '1']);
   } finally {
-    widget1?.dispose({ preserveHotState: false });
-    widget2?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget Skill settings tab persists two-tier model settings', async () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver,
-    hot: globalThis.__agyControlPageHotState
-  };
-
-  let widget = null;
+  const { sheet, createWidget, cleanup } = setupControlPageTest({ pathname: '/c/conv-settings-cp' });
   try {
-    const { root, head, body, MockEl, docListeners, scrollCalls } = makeMockDom();
-    const sheet = new MockEl('div');
-    sheet.className = 'agy-sheet';
-    body.appendChild(sheet);
-
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener(t, fn) {
-        if (!docListeners.has(t)) docListeners.set(t, []);
-        docListeners.get(t).push(fn);
-      },
-      removeEventListener(t, fn) {
-        const list = docListeners.get(t) || [];
-        docListeners.set(t, list.filter(f => f !== fn));
-      }
-    };
-    globalThis.location = { pathname: '/c/conv-settings-cp' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
     const updatePatches = [];
     let currentSettings = {
       provider: 'auto',
@@ -1063,27 +882,9 @@ test('createControlPageWidget Skill settings tab persists two-tier model setting
       autoContextAdvice: false
     };
 
-    widget = createControlPageWidget({
-      version: '0.1.0',
+    const widget = createWidget({
       bundleHash: 'settings-cp-1',
       callBridge: async (action, params) => {
-        if (action === 'kit.state') {
-          return {
-            ok: true,
-            settings: { enabled: true, skillCopilot: true },
-            health: { connected: true, connectionState: 'connected', windowCount: 1 },
-            launch: {}
-          };
-        }
-        if (action === 'speed.stats') {
-          return { ok: true, summary: { totalReplies: 0 }, bins: [], byModel: [], recentAnomalies: [] };
-        }
-        if (action === 'skills.list') {
-          return { ok: true, items: [], stats: { pendingEnabled: 0 } };
-        }
-        if (action === 'usage.stats') {
-          return { ok: true, summary: { totalUses: 0, uniqueSkills: 0, totalConversations: 0 }, ranking: [], recent: [] };
-        }
         if (action === 'predict.status') {
           return { ok: true, settings: currentSettings };
         }
@@ -1093,7 +894,7 @@ test('createControlPageWidget Skill settings tab persists two-tier model setting
           currentSettings = { ...currentSettings, ...patch };
           return { ok: true, settings: currentSettings };
         }
-        return { ok: false };
+        return undefined;
       }
     });
 
@@ -1154,52 +955,15 @@ test('createControlPageWidget Skill settings tab persists two-tier model setting
     assert.equal(updatePatches[0].autoContextAdvice, true);
     assert.match(sheet.querySelector('[data-testid="agy-kit-page-msg"]').textContent, /模型设置已保存/);
   } finally {
-    widget?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget isolates settings form edits from kit.state updates, supports arrow-key tabs, legacy hotState, and global recovery banner', async () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver,
-    hot: globalThis.__agyControlPageHotState
-  };
-
-  let widget1 = null;
-  let widget2 = null;
+  const { sheet, docState, createWidget, cleanup } = setupControlPageTest({ pathname: '/c/conv-isolation' });
   try {
-    const { root, head, body, MockEl, docListeners, docState } = makeMockDom();
-    const sheet = new MockEl('div');
-    sheet.className = 'agy-sheet';
-    body.appendChild(sheet);
-
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      get activeElement() { return docState.activeElement; },
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener(t, fn) {
-        if (!docListeners.has(t)) docListeners.set(t, []);
-        docListeners.get(t).push(fn);
-      },
-      removeEventListener(t, fn) {
-        const list = docListeners.get(t) || [];
-        docListeners.set(t, list.filter(f => f !== fn));
-      }
-    };
-    globalThis.location = { pathname: '/c/conv-isolation' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
     let kitResolver = null;
-    widget1 = createControlPageWidget({
-      version: '0.1.0',
+    const widget1 = createWidget({
       bundleHash: 'iso-1',
       callBridge: async action => {
         if (action === 'kit.state') {
@@ -1220,16 +984,7 @@ test('createControlPageWidget isolates settings form edits from kit.state update
             }
           };
         }
-        if (action === 'skills.list') {
-          return { ok: true, items: [], stats: { pendingEnabled: 0 } };
-        }
-        if (action === 'speed.stats') {
-          return { ok: true, summary: { llmCount: 0 }, buckets: [], models: [] };
-        }
-        if (action === 'usage.stats') {
-          return { ok: true, summary: { totalUses: 0, uniqueSkills: 0, totalConversations: 0 }, ranking: [], recent: [] };
-        }
-        return { ok: true };
+        return undefined;
       }
     });
 
@@ -1275,17 +1030,13 @@ test('createControlPageWidget isolates settings form edits from kit.state update
 
     // Legacy hot-state migration (skillsTab -> activeSection)
     globalThis.__agyControlPageHotState = { open: true, skillsTab: 'usage', savedAt: Date.now() };
-    widget2 = createControlPageWidget({
-      version: '0.1.0',
+    const widget2 = createWidget({
       bundleHash: 'iso-2',
       callBridge: async action => {
-        if (action === 'kit.state') {
-          return { ok: true, settings: { enabled: true }, health: { connected: true, connectionState: 'connected', windowCount: 1 }, launch: {} };
-        }
         if (action === 'usage.stats') {
           return { ok: true, summary: { totalUses: 2, uniqueSkills: 1, totalConversations: 1 }, ranking: [], recent: [] };
         }
-        return { ok: true };
+        return undefined;
       }
     });
     await new Promise(r => setTimeout(r, 15));
@@ -1293,49 +1044,13 @@ test('createControlPageWidget isolates settings form edits from kit.state update
     assert.equal(widget2.status().activeSection, 'usage');
     assert.ok(sheet.querySelector('[data-testid="agy-kit-page-usage-card"]'));
   } finally {
-    widget1?.dispose({ preserveHotState: false });
-    widget2?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget resets clearApiKeyFlag/relaunchConfirm, scopes guides translation, syncs predict settings, and keeps nav focus', async () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver,
-    hot: globalThis.__agyControlPageHotState
-  };
-
-  let widget = null;
+  const { sheet, docState, createWidget, cleanup } = setupControlPageTest({ pathname: '/c/conv-a' });
   try {
-    const { root, head, body, MockEl, docListeners, docState } = makeMockDom();
-    const sheet = new MockEl('div');
-    sheet.className = 'agy-sheet';
-    body.appendChild(sheet);
-
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      get activeElement() { return docState.activeElement; },
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener(t, fn) {
-        if (!docListeners.has(t)) docListeners.set(t, []);
-        docListeners.get(t).push(fn);
-      },
-      removeEventListener(t, fn) {
-        const list = docListeners.get(t) || [];
-        docListeners.set(t, list.filter(f => f !== fn));
-      }
-    };
-    globalThis.location = { pathname: '/c/conv-a' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
     const savedPatches = [];
     const predictNotifications = [];
     let relaunchCalls = 0;
@@ -1343,8 +1058,7 @@ test('createControlPageWidget resets clearApiKeyFlag/relaunchConfirm, scopes gui
     let resolveKitRefresh = null;
     let kitCallCount = 0;
 
-    widget = createControlPageWidget({
-      version: '0.1.0',
+    const widget = createWidget({
       bundleHash: 'review-fixes',
       onPredictSettingsUpdated: next => predictNotifications.push(next),
       callBridge: async (action, params) => {
@@ -1488,41 +1202,13 @@ test('createControlPageWidget resets clearApiKeyFlag/relaunchConfirm, scopes gui
     assert.equal(docState.activeElement?.getAttribute?.('data-cp-section'), 'skills');
     assert.notEqual(docState.activeElement, focusedOnOpen);
   } finally {
-    widget?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });
 
 test('createControlPageWidget history tab displays run metrics, adoption rate, details, filters, and clear action', async () => {
-  const saved = {
-    document: globalThis.document,
-    location: globalThis.location,
-    MutationObserver: globalThis.MutationObserver,
-    hot: globalThis.__agyControlPageHotState
-  };
-
-  let widget = null;
+  const { sheet, createWidget, cleanup } = setupControlPageTest({ pathname: '/c/conv-hist-1' });
   try {
-    const { root, head, body, MockEl } = makeMockDom();
-    const sheet = new MockEl('div');
-    sheet.className = 'agy-sheet';
-    body.appendChild(sheet);
-
-    globalThis.document = {
-      documentElement: root,
-      head,
-      body,
-      visibilityState: 'visible',
-      createElement: t => new MockEl(t),
-      getElementById: id => body.querySelector(`[id="${id}"]`) || head.querySelector(`[id="${id}"]`),
-      querySelectorAll: s => body.querySelectorAll(s),
-      querySelector: s => body.querySelector(s),
-      addEventListener() {},
-      removeEventListener() {}
-    };
-    globalThis.location = { pathname: '/c/conv-hist-1' };
-    globalThis.MutationObserver = class { observe() {} disconnect() {} };
-
     const historyRequests = [];
     let cleared = false;
     let mockRuns = [
@@ -1578,8 +1264,7 @@ test('createControlPageWidget history tab displays run metrics, adoption rate, d
       }
     ];
 
-    widget = createControlPageWidget({
-      version: '0.1.0',
+    const widget = createWidget({
       bundleHash: 'hist-cp-1',
       callBridge: async (action, params) => {
         if (action === 'kit.state') {
@@ -1668,7 +1353,6 @@ test('createControlPageWidget history tab displays run metrics, adoption rate, d
     assert.equal(histCard.querySelectorAll('[data-cp-history-item="true"]').length, 0);
     assert.match(histCard.textContent, /暂无运行记录/);
   } finally {
-    widget?.dispose({ preserveHotState: false });
-    Object.assign(globalThis, saved);
+    cleanup();
   }
 });

@@ -25,6 +25,7 @@ English | [简体中文](./README.zh-CN.md)
 | **Keep Empty Workspaces** | `keepEmptyWorkspaces` | Keeps workspaces visible in the sidebar after all conversations are archived, with quick new-chat, pinning, and removal actions. |
 | **Unified Top-Bar Tabs** | `topBarUnifiedTabs` | Surfaces unified conversation, files, review, and terminal tabs when the side panel is maximized. |
 | **Browser Resolution Toolbar** | `browserToolbar` | Adds mobile, tablet, and desktop viewport presets plus orientation rotation next to the built-in browser address bar. |
+| **Pi Terminal Conversations** | `terminalConversations` | Opens live Pi / shell terminal pages directly from workspaces and new-chat actions, keeping sessions alive in the background with auto titles and OSC status. |
 
 ### 2. Composer Assistant & Context Advisor (`skillCopilot`)
 
@@ -45,7 +46,7 @@ Mounts a lightweight button beside the composer model selector:
 
 Adds an **Agy Kit** entry to the Antigravity sidebar (plus an auxiliary sidecar web UI) with 6 sections:
 
-1. **Features & Maintenance**: Master switch (`enabled`), individual toggles and live mount status for all 5 modules, one-click relaunch into debug mode, and GitHub update checking/applying.
+1. **Features & Maintenance**: Master switch (`enabled`), individual toggles and live mount status for all 6 modules (including `terminalConversations`), one-click relaunch into debug mode, and GitHub update checking/applying.
 2. **Runtime Speed**: Zero-dependency read-only analyzer over Antigravity's local SQLite conversation databases and transcripts—reporting effective output throughput (`tok/s`), median/P90 TTFT, step latency, local tool execution time, hourly/daily trends, per-model comparisons, and API error/retry diagnostics.
 3. **Skill Guide**: Browse and search active workspace-scoped skill cards by category, batch-generate missing guides, or copy/apply prompts.
 4. **Usage Stats**: Track global and per-conversation invocation counts and recency for each skill.

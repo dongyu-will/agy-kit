@@ -8,7 +8,7 @@
   },
   "restart_policy": "always",
   "display_name": "Agy Kit",
-  "description": "统一驱动侧边栏 48px 图标轨、保留无活跃对话工作区、顶栏统一标签、内置浏览器设备分辨率切换、输入框 Skill Copilot 浮层与运行速度统计。",
+  "description": "统一驱动侧边栏 48px 图标轨、保留无活跃对话工作区、顶栏统一标签、内置浏览器设备分辨率切换、输入框 Skill Copilot 浮层、Pi 终端对话页与运行速度统计。",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": false

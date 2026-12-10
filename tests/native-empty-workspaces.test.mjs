@@ -664,12 +664,14 @@ test('createKeepEmptyWorkspaces renders terminal quick button when onOpenTermina
   };
 
   let termOn = true;
+  let termPreset = 'pi';
   let hasTerms = false;
   let renderCalls = 0;
   const opened = [];
   const widget = createKeepEmptyWorkspaces(doc, {
     enabled: () => true,
     terminalEnabled: () => termOn,
+    terminalPreset: () => termPreset,
     hasProjectTerminals: id => hasTerms && id === 'p-empty-term',
     onRendered: () => { renderCalls += 1; },
     onOpenTerminal: item => opened.push(item)
@@ -678,10 +680,20 @@ test('createKeepEmptyWorkspaces renders terminal quick button when onOpenTermina
 
   const termBtn = listEl.querySelector('[data-testid="agy-ew-new-term-btn"]');
   assert.ok(termBtn);
+  assert.ok(termBtn.querySelector('svg[data-agy-icon="pi"]'));
+  assert.equal(termBtn.querySelector('svg[data-agy-icon="pi"]').getAttribute('viewBox'), '0 0 16 16');
   termBtn.click();
   assert.equal(opened.length, 1);
   assert.equal(opened[0].id, 'p-empty-term');
   assert.equal(opened[0].folderUri, 'file:///tmp/term-ws');
+
+  // Switching preset to shell updates the quick-launch icon to terminal
+  termPreset = 'shell';
+  widget.sync();
+  assert.ok(listEl.querySelector('[data-testid="agy-ew-new-term-btn"]')?.querySelector('svg[data-agy-icon="terminal"]'));
+  termPreset = 'pi';
+  widget.sync();
+  assert.ok(listEl.querySelector('[data-testid="agy-ew-new-term-btn"]')?.querySelector('svg[data-agy-icon="pi"]'));
 
   // Auto-expands drawer without empty note when project has active terminals
   hasTerms = true;

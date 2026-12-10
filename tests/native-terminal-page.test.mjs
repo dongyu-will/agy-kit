@@ -215,6 +215,86 @@ function createMockDoc() {
   return doc;
 }
 
+function createMockTerminalClass(instances = null, { cols = 120, rows = 36 } = {}) {
+  return class MockTerminal {
+    constructor(opts) {
+      this.opts = opts;
+      this.cols = cols;
+      this.rows = rows;
+      this.options = {};
+      this.writes = [];
+      this.cleared = 0;
+      this.resets = 0;
+      this.refreshes = 0;
+      this.focuses = 0;
+      this.disposed = false;
+      this._onData = null;
+      this._keyHandler = null;
+      this._hasSel = false;
+      instances?.push(this);
+    }
+    loadAddon(addon) { this.addon = addon; }
+    attachCustomKeyEventHandler(fn) { this._keyHandler = fn; }
+    hasSelection() { return this._hasSel; }
+    getSelection() { return 'copied-text'; }
+    open(el) { this.container = el; }
+    write(b) { this.writes.push(Buffer.from(b).toString('utf8')); }
+    clear() { this.cleared += 1; }
+    reset() { this.resets += 1; }
+    refresh() { this.refreshes += 1; }
+    focus() { this.focuses += 1; }
+    onData(fn) {
+      this._onData = fn;
+      return { dispose: () => { this._onData = null; } };
+    }
+    dispose() { this.disposed = true; }
+  };
+}
+
+function setupTerminalTestEnv({ pathname = '/', search = '', withComposer = false } = {}) {
+  const prevLocation = globalThis.location;
+  const doc = createMockDoc();
+  globalThis.location = { pathname, search };
+
+  const nav = doc.createElement('div');
+  nav.setAttribute('role', 'navigation');
+  const listEl = doc.createElement('div');
+  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  nav.appendChild(listEl);
+
+  const sheet = doc.createElement('div');
+  sheet.className = 'agy-sheet';
+  if (withComposer) {
+    const composerCard = doc.createElement('div');
+    composerCard.className = 'surface-composer-card';
+    sheet.appendChild(composerCard);
+  }
+
+  doc.body.appendChild(nav);
+  doc.body.appendChild(sheet);
+
+  const widgets = [];
+  const createWidget = (opts = {}) => {
+    const w = createTerminalPageWidget({
+      doc,
+      enabled: () => true,
+      TerminalClass: opts.TerminalClass || createMockTerminalClass(),
+      FitAddonClass: opts.FitAddonClass || class { fit() { this.fitted = true; } },
+      ...opts
+    });
+    widgets.push(w);
+    return w;
+  };
+
+  const cleanup = () => {
+    for (const w of widgets) w?.dispose({ preserveHotState: false });
+    if (prevLocation === undefined) delete globalThis.location;
+    else globalThis.location = prevLocation;
+  };
+
+  return { doc, nav, listEl, sheet, createWidget, cleanup };
+}
+
 test('buildXtermTheme provides dark and light palettes', () => {
   const dark = buildXtermTheme(true);
   assert.equal(dark.background, '#181a1f');
@@ -229,18 +309,16 @@ test('buildXtermTheme provides dark and light palettes', () => {
 });
 
 test('createTerminalPageWidget integrates new-conversation bar, workspace button, xterm page, background hide, and hot reload', async () => {
-  const prevLocation = globalThis.location;
-  const doc = createMockDoc();
-  globalThis.location = { pathname: '/', search: '?project=proj-2' };
+  const { doc, nav, listEl, sheet, createWidget, cleanup } = setupTerminalTestEnv({
+    pathname: '/',
+    search: '?project=proj-2',
+    withComposer: true
+  });
 
-  const nav = doc.createElement('div');
-  nav.setAttribute('role', 'navigation');
   const navLink = doc.createElement('a');
   navLink.setAttribute('href', '/plugins');
-  nav.appendChild(navLink);
+  nav.insertBefore(navLink, listEl);
 
-  const listEl = doc.createElement('div');
-  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
   const wsHeader = doc.createElement('div');
   wsHeader.setAttribute('data-sidebar-section-drop-id', 'proj-1');
   const wsCard = doc.createElement('button');
@@ -248,16 +326,6 @@ test('createTerminalPageWidget integrates new-conversation bar, workspace button
   wsCard.setAttribute('data-project-label', 'alpha-repo');
   wsHeader.appendChild(wsCard);
   listEl.appendChild(wsHeader);
-  nav.appendChild(listEl);
-
-  const sheet = doc.createElement('div');
-  sheet.className = 'agy-sheet';
-  const composerCard = doc.createElement('div');
-  composerCard.className = 'surface-composer-card';
-  sheet.appendChild(composerCard);
-
-  doc.body.appendChild(nav);
-  doc.body.appendChild(sheet);
 
   const core = {
     storageService: { get: k => (k === 'new-convo-last-selected-project' ? 'proj-1' : null) },
@@ -287,49 +355,15 @@ test('createTerminalPageWidget integrates new-conversation bar, workspace button
   assert.equal(extracted.lastProjectId, 'proj-1');
 
   const createdInstances = [];
-  class MockTerminal {
-    constructor(opts) {
-      this.opts = opts;
-      this.cols = 120;
-      this.rows = 36;
-      this.writes = [];
-      this.cleared = 0;
-      this.disposed = false;
-      this._onData = null;
-      this._keyHandler = null;
-      this._hasSel = false;
-      createdInstances.push(this);
-    }
-    loadAddon(addon) { this.addon = addon; }
-    attachCustomKeyEventHandler(fn) { this._keyHandler = fn; }
-    hasSelection() { return this._hasSel; }
-    getSelection() { return 'copied-text'; }
-    open(el) { this.container = el; }
-    write(bytes) { this.writes.push(Buffer.from(bytes).toString('utf8')); }
-    clear() { this.cleared += 1; }
-    focus() {}
-    onData(fn) {
-      this._onData = fn;
-      return { dispose: () => { this._onData = null; } };
-    }
-    dispose() { this.disposed = true; }
-  }
-  class MockFitAddon {
-    fit() { this.fitted = true; }
-  }
-
   const bridgeCalls = [];
   const sessions = [];
   let beforeOpenCalls = 0;
 
-  const widget = createTerminalPageWidget({
-    doc,
+  const widget = createWidget({
     version: '0.2.1',
     bundleHash: 'h1',
-    enabled: () => true,
     onBeforeOpen: () => { beforeOpenCalls += 1; },
-    TerminalClass: MockTerminal,
-    FitAddonClass: MockFitAddon,
+    TerminalClass: createMockTerminalClass(createdInstances),
     callBridge: async (action, params) => {
       bridgeCalls.push({ action, params });
       if (action === 'terminal.list') {
@@ -452,31 +486,16 @@ test('createTerminalPageWidget integrates new-conversation bar, workspace button
     assert.equal(nav.querySelector(`[${TERMINAL_SIDEBAR_ATTR}="true"]`), null);
     delete globalThis.__agyTerminalHotState;
   } finally {
-    widget.dispose({ preserveHotState: false });
-    if (prevLocation === undefined) delete globalThis.location;
-    else globalThis.location = prevLocation;
+    cleanup();
   }
 });
 
 test('createTerminalPageWidget buffers attach chunks by seq, isolates tab-switch input, preserves outside-of-project, and shows external errors', async () => {
-  const prevLocation = globalThis.location;
-  const doc = createMockDoc();
-  globalThis.location = { pathname: '/', search: '?project=outside-of-project' };
-
-  const nav = doc.createElement('div');
-  nav.setAttribute('role', 'navigation');
-  const listEl = doc.createElement('div');
-  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
-  nav.appendChild(listEl);
-
-  const sheet = doc.createElement('div');
-  sheet.className = 'agy-sheet';
-  const composerCard = doc.createElement('div');
-  composerCard.className = 'surface-composer-card';
-  sheet.appendChild(composerCard);
-
-  doc.body.appendChild(nav);
-  doc.body.appendChild(sheet);
+  const { doc, listEl, sheet, createWidget, cleanup } = setupTerminalTestEnv({
+    pathname: '/',
+    search: '?project=outside-of-project',
+    withComposer: true
+  });
 
   const core = {
     storageService: { get: () => 'proj-1' },
@@ -496,27 +515,6 @@ test('createTerminalPageWidget buffers attach chunks by seq, isolates tab-switch
   listEl.__reactFiber$test2 = { memoizedProps: { value: { core, store } } };
 
   const instances = [];
-  class MockTerm2 {
-    constructor() {
-      this.cols = 100;
-      this.rows = 30;
-      this.writes = [];
-      this.disposed = false;
-      this._onData = null;
-      instances.push(this);
-    }
-    loadAddon() {}
-    attachCustomKeyEventHandler() {}
-    open() {}
-    write(b) { this.writes.push(Buffer.from(b).toString('utf8')); }
-    focus() {}
-    onData(fn) {
-      this._onData = fn;
-      return { dispose: () => { this._onData = null; } };
-    }
-    dispose() { this.disposed = true; }
-  }
-
   let resolveSecondAttach = null;
   let failCreate = false;
   const inputs = [];
@@ -526,11 +524,8 @@ test('createTerminalPageWidget buffers attach chunks by seq, isolates tab-switch
     { id: 't2', projectId: 'proj-1', projectName: 'alpha-repo', cwd: '/tmp/alpha', title: 'Pi 2', preset: 'pi', status: 'running' }
   ];
 
-  const widget = createTerminalPageWidget({
-    doc,
-    enabled: () => true,
-    TerminalClass: MockTerm2,
-    FitAddonClass: class { fit() {} },
+  const widget = createWidget({
+    TerminalClass: createMockTerminalClass(instances, { cols: 100, rows: 30 }),
     callBridge: async (action, params) => {
       if (action === 'terminal.list') {
         return { ok: true, available: true, sessions: [...sessions], config: { defaultPreset: 'pi', customCommand: '', fontSize: 13 } };
@@ -598,21 +593,12 @@ test('createTerminalPageWidget buffers attach chunks by seq, isolates tab-switch
     assert.ok(toast);
     assert.match(toast.textContent, /上限/);
   } finally {
-    widget.dispose({ preserveHotState: false });
-    if (prevLocation === undefined) delete globalThis.location;
-    else globalThis.location = prevLocation;
+    cleanup();
   }
 });
 
 test('createTerminalPageWidget mounts project terminals inline beside conversation rows and collapses/cleans up properly', async () => {
-  const prevLocation = globalThis.location;
-  const doc = createMockDoc();
-  globalThis.location = { pathname: '/c/conv-1', search: '' };
-
-  const nav = doc.createElement('div');
-  nav.setAttribute('role', 'navigation');
-  const listEl = doc.createElement('div');
-  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  const { doc, nav, listEl, sheet, createWidget, cleanup } = setupTerminalTestEnv({ pathname: '/c/conv-1' });
 
   const projHost = doc.createElement('div');
   projHost.setAttribute('data-sidebar-section-drop-id', 'proj-1');
@@ -636,12 +622,6 @@ test('createTerminalPageWidget mounts project terminals inline beside conversati
 
   listEl.appendChild(projHost);
   listEl.appendChild(emptyRoot);
-  nav.appendChild(listEl);
-
-  const sheet = doc.createElement('div');
-  sheet.className = 'agy-sheet';
-  doc.body.appendChild(nav);
-  doc.body.appendChild(sheet);
 
   const sessions = [
     { id: 't-proj1', projectId: 'proj-1', projectName: 'alpha-repo', cwd: '/tmp/alpha', title: 'Pi · alpha-repo', preset: 'pi', status: 'running' },
@@ -649,21 +629,9 @@ test('createTerminalPageWidget mounts project terminals inline beside conversati
   ];
 
   let sessionNotifies = 0;
-  const widget = createTerminalPageWidget({
-    doc,
-    enabled: () => true,
+  const widget = createWidget({
     onSessionsChange: () => { sessionNotifies += 1; },
-    TerminalClass: class {
-      constructor() { this.cols = 100; this.rows = 30; }
-      loadAddon() {}
-      attachCustomKeyEventHandler() {}
-      open() {}
-      write() {}
-      focus() {}
-      onData() { return { dispose() {} }; }
-      dispose() {}
-    },
-    FitAddonClass: class { fit() {} },
+    TerminalClass: createMockTerminalClass(null, { cols: 100, rows: 30 }),
     callBridge: async (action, params) => {
       if (action === 'terminal.list') {
         return { ok: true, available: true, sessions: [...sessions], config: { defaultPreset: 'pi', customCommand: '', fontSize: 13 } };
@@ -727,71 +695,22 @@ test('createTerminalPageWidget mounts project terminals inline beside conversati
     widget.dispose({ preserveHotState: false });
     assert.equal(doc.querySelectorAll(`[${WS_TERM_GROUP_ATTR}]`).length, 0);
   } finally {
-    widget.dispose({ preserveHotState: false });
-    if (prevLocation === undefined) delete globalThis.location;
-    else globalThis.location = prevLocation;
+    cleanup();
   }
 });
 
 test('createTerminalPageWidget opens optimistically, skips redundant attach on create, and reuses cached xterm with incremental sinceSeq', async () => {
-  const prevLocation = globalThis.location;
-  const doc = createMockDoc();
-  globalThis.location = { pathname: '/', search: '' };
-
-  const nav = doc.createElement('div');
-  nav.setAttribute('role', 'navigation');
-  const listEl = doc.createElement('div');
-  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
-  nav.appendChild(listEl);
-
-  const sheet = doc.createElement('div');
-  sheet.className = 'agy-sheet';
-  const composerCard = doc.createElement('div');
-  composerCard.className = 'surface-composer-card';
-  sheet.appendChild(composerCard);
-
-  doc.body.appendChild(nav);
-  doc.body.appendChild(sheet);
+  const { sheet, createWidget, cleanup } = setupTerminalTestEnv({ pathname: '/', withComposer: true });
 
   const instances = [];
-  class MockCachedTerm {
-    constructor() {
-      this.cols = 120;
-      this.rows = 36;
-      this.options = {};
-      this.writes = [];
-      this.resets = 0;
-      this.refreshes = 0;
-      this.focuses = 0;
-      this.disposed = false;
-      this._onData = null;
-      instances.push(this);
-    }
-    loadAddon() {}
-    attachCustomKeyEventHandler() {}
-    open(el) { this.container = el; }
-    write(b) { this.writes.push(Buffer.from(b).toString('utf8')); }
-    reset() { this.resets += 1; }
-    refresh() { this.refreshes += 1; }
-    focus() { this.focuses += 1; }
-    onData(fn) {
-      this._onData = fn;
-      return { dispose: () => { this._onData = null; } };
-    }
-    dispose() { this.disposed = true; }
-  }
-
   let resolveCreate = null;
   let createCounter = 0;
   const sessions = [];
   const bridgeCalls = [];
   let deltaForT1 = '';
 
-  const widget = createTerminalPageWidget({
-    doc,
-    enabled: () => true,
-    TerminalClass: MockCachedTerm,
-    FitAddonClass: class { fit() {} },
+  const widget = createWidget({
+    TerminalClass: createMockTerminalClass(instances),
     callBridge: async (action, params) => {
       bridgeCalls.push({ action, params });
       if (action === 'terminal.list') {
@@ -895,21 +814,12 @@ test('createTerminalPageWidget opens optimistically, skips redundant attach on c
     assert.equal(instances[0].resets, 0);
     assert.equal(instances[0].writes.join(''), 'pi-ready\r\nmissed-delta');
   } finally {
-    widget.dispose({ preserveHotState: false });
-    if (prevLocation === undefined) delete globalThis.location;
-    else globalThis.location = prevLocation;
+    cleanup();
   }
 });
 
 test('createTerminalPageWidget scopes CSS tokens to workspace groups and renders activity indicators in sidebar and topbar', async () => {
-  const prevLocation = globalThis.location;
-  const doc = createMockDoc();
-  globalThis.location = { pathname: '/c/conv-1', search: '' };
-
-  const nav = doc.createElement('div');
-  nav.setAttribute('role', 'navigation');
-  const listEl = doc.createElement('div');
-  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  const { doc, nav, listEl, sheet, createWidget, cleanup } = setupTerminalTestEnv({ pathname: '/c/conv-1' });
 
   const projHost = doc.createElement('div');
   projHost.setAttribute('data-sidebar-section-drop-id', 'proj-1');
@@ -922,32 +832,14 @@ test('createTerminalPageWidget scopes CSS tokens to workspace groups and renders
   projHost.appendChild(projCard);
   projHost.appendChild(convRow);
   listEl.appendChild(projHost);
-  nav.appendChild(listEl);
-
-  const sheet = doc.createElement('div');
-  sheet.className = 'agy-sheet';
-  doc.body.appendChild(nav);
-  doc.body.appendChild(sheet);
 
   const sessions = [
     { id: 't1', projectId: 'proj-1', projectName: 'alpha-repo', cwd: '/tmp/alpha', title: 'Pi · alpha-repo', preset: 'pi', status: 'running', activity: 'idle', activityKind: '', activityMessage: '' },
     { id: 't2', projectId: '', projectName: '', cwd: '/tmp/free', title: 'Pi · free', preset: 'pi', status: 'running', activity: 'idle', activityKind: '', activityMessage: '' }
   ];
 
-  const widget = createTerminalPageWidget({
-    doc,
-    enabled: () => true,
-    TerminalClass: class {
-      constructor() { this.cols = 100; this.rows = 30; }
-      loadAddon() {}
-      attachCustomKeyEventHandler() {}
-      open() {}
-      write() {}
-      focus() {}
-      onData() { return { dispose() {} }; }
-      dispose() {}
-    },
-    FitAddonClass: class { fit() {} },
+  const widget = createWidget({
+    TerminalClass: createMockTerminalClass(null, { cols: 100, rows: 30 }),
     callBridge: async (action, params) => {
       if (action === 'terminal.list') {
         return { ok: true, available: true, sessions: sessions.map(s => ({ ...s })), config: { defaultPreset: 'pi', customCommand: '', fontSize: 13 } };
@@ -1037,16 +929,12 @@ test('createTerminalPageWidget scopes CSS tokens to workspace groups and renders
     assert.equal(findRow('t1').getAttribute('data-session-activity'), 'exited');
     assert.equal(findRow('t1').querySelector('.agy-term-sb-pill').textContent, '已退出');
   } finally {
-    widget.dispose({ preserveHotState: false });
-    if (prevLocation === undefined) delete globalThis.location;
-    else globalThis.location = prevLocation;
+    cleanup();
   }
 });
 
 test('createTerminalPageWidget coalesces live writes per animation frame and mounts inline inside virtualized containers with additive translate shifts', async () => {
-  const prevLocation = globalThis.location;
-  const doc = createMockDoc();
-  globalThis.location = { pathname: '/c/conv-1', search: '' };
+  const { doc, nav, listEl, sheet, createWidget, cleanup } = setupTerminalTestEnv({ pathname: '/c/conv-1' });
 
   let rafSeq = 0;
   const rafQueue = new Map();
@@ -1067,10 +955,6 @@ test('createTerminalPageWidget coalesces live writes per animation frame and mou
 
   doc.defaultView.getComputedStyle = el => el._computedStyle || { backgroundColor: '#181a1f', color: '#e6edf3' };
 
-  const nav = doc.createElement('div');
-  nav.setAttribute('role', 'navigation');
-  const listEl = doc.createElement('div');
-  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
   const virtContainer = doc.createElement('div');
 
   const makeVirtRow = (idx, y, h, extraStyle = null) => {
@@ -1112,39 +996,14 @@ test('createTerminalPageWidget coalesces live writes per animation frame and mou
   virtContainer.appendChild(convFigra);
   virtContainer.appendChild(daguanProj.row);
   listEl.appendChild(virtContainer);
-  nav.appendChild(listEl);
-
-  const sheet = doc.createElement('div');
-  sheet.className = 'agy-sheet';
-  doc.body.appendChild(nav);
-  doc.body.appendChild(sheet);
 
   const termInstances = [];
-  class MockRafTerm {
-    constructor() {
-      this.cols = 100;
-      this.rows = 30;
-      this.writes = [];
-      termInstances.push(this);
-    }
-    loadAddon() {}
-    attachCustomKeyEventHandler() {}
-    open() {}
-    write(b) { this.writes.push(Buffer.from(b).toString('utf8')); }
-    focus() {}
-    onData() { return { dispose() {} }; }
-    dispose() {}
-  }
-
   const sessions = [
     { id: 't1', projectId: 'proj-figra', projectName: 'figra', cwd: '/tmp/figra', title: 'Pi · figra', preset: 'pi', status: 'running', activity: 'working' }
   ];
 
-  const widget = createTerminalPageWidget({
-    doc,
-    enabled: () => true,
-    TerminalClass: MockRafTerm,
-    FitAddonClass: class { fit() {} },
+  const widget = createWidget({
+    TerminalClass: createMockTerminalClass(termInstances, { cols: 100, rows: 30 }),
     callBridge: async (action, params) => {
       if (action === 'terminal.list') {
         return { ok: true, available: true, sessions: sessions.map(s => ({ ...s })), config: { defaultPreset: 'pi', customCommand: '', fontSize: 13 } };
@@ -1229,21 +1088,12 @@ test('createTerminalPageWidget coalesces live writes per animation frame and mou
     assert.equal(convA.getAttribute('data-agy-vshift'), null);
     assert.equal(virtContainer.style.marginBottom, '');
   } finally {
-    widget.dispose({ preserveHotState: false });
-    if (prevLocation === undefined) delete globalThis.location;
-    else globalThis.location = prevLocation;
+    cleanup();
   }
 });
 
 test('createTerminalPageWidget displays auto-extracted conversation titles in sidebar/topbar and fuller summary in hover tooltips', async () => {
-  const prevLocation = globalThis.location;
-  const doc = createMockDoc();
-  globalThis.location = { pathname: '/c/conv-1', search: '' };
-
-  const nav = doc.createElement('div');
-  nav.setAttribute('role', 'navigation');
-  const listEl = doc.createElement('div');
-  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  const { doc, listEl, sheet, createWidget, cleanup } = setupTerminalTestEnv({ pathname: '/c/conv-1' });
 
   const projHost = doc.createElement('div');
   projHost.setAttribute('data-sidebar-section-drop-id', 'proj-1');
@@ -1256,12 +1106,6 @@ test('createTerminalPageWidget displays auto-extracted conversation titles in si
   projHost.appendChild(projCard);
   projHost.appendChild(convRow);
   listEl.appendChild(projHost);
-  nav.appendChild(listEl);
-
-  const sheet = doc.createElement('div');
-  sheet.className = 'agy-sheet';
-  doc.body.appendChild(nav);
-  doc.body.appendChild(sheet);
 
   const sessions = [
     {
@@ -1280,20 +1124,8 @@ test('createTerminalPageWidget displays auto-extracted conversation titles in si
     }
   ];
 
-  const widget = createTerminalPageWidget({
-    doc,
-    enabled: () => true,
-    TerminalClass: class {
-      constructor() { this.cols = 100; this.rows = 30; }
-      loadAddon() {}
-      attachCustomKeyEventHandler() {}
-      open() {}
-      write() {}
-      focus() {}
-      onData() { return { dispose() {} }; }
-      dispose() {}
-    },
-    FitAddonClass: class { fit() {} },
+  const widget = createWidget({
+    TerminalClass: createMockTerminalClass(null, { cols: 100, rows: 30 }),
     callBridge: async (action, params) => {
       if (action === 'terminal.list') {
         return { ok: true, available: true, sessions: sessions.map(s => ({ ...s })), config: { defaultPreset: 'pi', customCommand: '', fontSize: 13 } };
@@ -1329,21 +1161,12 @@ test('createTerminalPageWidget displays auto-extracted conversation titles in si
     assert.match(projHost.querySelector('[data-agy-term-session-id="t1"]').title, /已完成验收/);
     assert.match(sheet.querySelector('[data-session-id="t1"]').title, /已完成验收/);
   } finally {
-    widget.dispose({ preserveHotState: false });
-    if (prevLocation === undefined) delete globalThis.location;
-    else globalThis.location = prevLocation;
+    cleanup();
   }
 });
 
 test('createTerminalPageWidget retries list after initial failure, dedups superseded attaches, removes unmounted virtual rows, keeps failed closes, and gates disabled presence', async () => {
-  const prevLocation = globalThis.location;
-  const doc = createMockDoc();
-  globalThis.location = { pathname: '/c/conv-1', search: '' };
-
-  const nav = doc.createElement('div');
-  nav.setAttribute('role', 'navigation');
-  const listEl = doc.createElement('div');
-  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  const { doc, listEl, sheet, createWidget, cleanup } = setupTerminalTestEnv({ pathname: '/c/conv-1' });
   const virtContainer = doc.createElement('div');
 
   const makeProjRow = (idx, y, h, pid, label) => {
@@ -1367,12 +1190,6 @@ test('createTerminalPageWidget retries list after initial failure, dedups supers
   const projRow = makeProjRow(0, 0, 32, 'proj-1', 'alpha-repo');
   virtContainer.appendChild(projRow);
   listEl.appendChild(virtContainer);
-  nav.appendChild(listEl);
-
-  const sheet = doc.createElement('div');
-  sheet.className = 'agy-sheet';
-  doc.body.appendChild(nav);
-  doc.body.appendChild(sheet);
 
   let enabledFlag = true;
   let listAttempts = 0;
@@ -1380,36 +1197,13 @@ test('createTerminalPageWidget retries list after initial failure, dedups supers
   let attachResolvers = [];
   const termInstances = [];
 
-  class MockHardenedTerm {
-    constructor() {
-      this.cols = 100;
-      this.rows = 30;
-      this.options = {};
-      this.writes = [];
-      this.resets = 0;
-      this.disposed = false;
-      termInstances.push(this);
-    }
-    loadAddon() {}
-    attachCustomKeyEventHandler() {}
-    open() {}
-    write(b) { this.writes.push(Buffer.from(b).toString('utf8')); }
-    reset() { this.resets += 1; }
-    refresh() {}
-    focus() {}
-    onData() { return { dispose() {} }; }
-    dispose() { this.disposed = true; }
-  }
-
   const sessions = [
     { id: 't1', projectId: 'proj-1', projectName: 'alpha-repo', cwd: '/tmp/alpha', title: 'Pi · alpha-repo', preset: 'pi', status: 'running', generation: 1 }
   ];
 
-  const widget = createTerminalPageWidget({
-    doc,
+  const widget = createWidget({
     enabled: () => enabledFlag,
-    TerminalClass: MockHardenedTerm,
-    FitAddonClass: class { fit() {} },
+    TerminalClass: createMockTerminalClass(termInstances, { cols: 100, rows: 30 }),
     callBridge: async (action, params) => {
       if (action === 'terminal.list') {
         listAttempts += 1;
@@ -1490,8 +1284,6 @@ test('createTerminalPageWidget retries list after initial failure, dedups supers
     enabledFlag = false;
     assert.equal(widget.hasSessionsForProject('proj-1'), false);
   } finally {
-    widget.dispose({ preserveHotState: false });
-    if (prevLocation === undefined) delete globalThis.location;
-    else globalThis.location = prevLocation;
+    cleanup();
   }
 });

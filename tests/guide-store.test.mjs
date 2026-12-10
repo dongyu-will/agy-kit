@@ -197,32 +197,6 @@ test('resolveCopilotRole and mergeWithSkills exclude background/auto skills from
   }
 });
 
-test('migrateLegacySkillData copies agy-skill-guide files into agy-kit/skill-copilot without overwriting or deleting source', () => {
-  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-kit-migrate-'));
-  try {
-    const legacyDir = join(appDataDir, 'plugin_data', 'agy-skill-guide');
-    const targetDir = join(appDataDir, 'plugin_data', 'agy-kit', 'skill-copilot');
-    mkdirSync(legacyDir, { recursive: true });
-    mkdirSync(targetDir, { recursive: true });
-
-    writeFileSync(join(legacyDir, 'guides.json'), '{"version":1,"guides":{"k":{"title":"旧"}}}', 'utf8');
-    writeFileSync(join(legacyDir, 'settings.json'), '{"provider":"antigravity"}', 'utf8');
-    writeFileSync(join(targetDir, 'settings.json'), '{"provider":"openai"}', 'utf8');
-
-    const resolved = defaultDataDir({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir } });
-    assert.equal(resolved, targetDir);
-
-    assert.equal(readFileSync(join(targetDir, 'guides.json'), 'utf8'), '{"version":1,"guides":{"k":{"title":"旧"}}}');
-    assert.equal(readFileSync(join(targetDir, 'settings.json'), 'utf8'), '{"provider":"openai"}');
-    assert.equal(readFileSync(join(legacyDir, 'guides.json'), 'utf8'), '{"version":1,"guides":{"k":{"title":"旧"}}}');
-
-    const secondRun = migrateLegacySkillData({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir }, targetDir });
-    assert.deepEqual(secondRun, []);
-  } finally {
-    rmSync(appDataDir, { recursive: true, force: true });
-  }
-});
-
 test('resolveTaskWeight and mergeWithSkills preserve explicit/guide weights and infer legacy guide weights', () => {
   assert.equal(
     resolveTaskWeight({ name: 'pstack-interrogate', explicitTaskWeight: 'light' }, { taskWeight: 'heavy' }),

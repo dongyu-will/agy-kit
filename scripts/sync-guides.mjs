@@ -47,12 +47,22 @@ const { cmd, flags } = parseArgs(process.argv);
 const store = createGuideStore();
 const normalizedWorkspaces = normalizeWorkspaceDirs('', flags.workspaceDirs);
 
-if (cmd === 'status') {
+const scanAndMerge = () => {
   const skills = scanSkills({
     workspaceDirs: flags.workspaceDirs,
     includeDisabled: flags.includeDisabled
   });
-  const merged = store.mergeWithSkills(skills);
+  return { skills, merged: store.mergeWithSkills(skills) };
+};
+
+const filterPending = (items, allowDisabled) => items.filter(it => {
+  if (!allowDisabled && !it.enabled) return false;
+  if (!flags.includeBackground && (it.triggerMode === 'auto' || it.copilotRole === 'background')) return false;
+  return it.guideStatus !== 'fresh';
+});
+
+if (cmd === 'status') {
+  const { merged } = scanAndMerge();
   const items = flags.includeDisabled ? merged.items : merged.items.filter(it => it.enabled);
   const summary = items.map(it => ({
     id: it.id,
@@ -83,16 +93,8 @@ if (cmd === 'status') {
     items: summary
   }, null, 2)}\n`);
 } else if (cmd === 'list-pending') {
-  const skills = scanSkills({
-    workspaceDirs: flags.workspaceDirs,
-    includeDisabled: flags.includeDisabled
-  });
-  const merged = store.mergeWithSkills(skills);
-  const pendingAll = merged.items.filter(it => {
-    if (!flags.includeDisabled && !it.enabled) return false;
-    if (!flags.includeBackground && (it.triggerMode === 'auto' || it.copilotRole === 'background')) return false;
-    return it.guideStatus !== 'fresh';
-  });
+  const { merged } = scanAndMerge();
+  const pendingAll = filterPending(merged.items, flags.includeDisabled);
   const pending = pendingAll.slice(0, flags.limit).map(it => ({
     id: it.id,
     name: it.name,
@@ -134,21 +136,14 @@ if (cmd === 'status') {
   }, null, 2)}\n`);
 } else if (cmd === 'translate') {
   const predictor = createSkillPredictor();
-  const skills = scanSkills({
-    workspaceDirs: flags.workspaceDirs,
-    includeDisabled: flags.includeDisabled
-  });
+  let { skills, merged } = scanAndMerge();
   let totalGenerated = 0;
   let batches = 0;
   let lastResult = { generatedCount: 0, remainingPending: 0, channel: '', model: '' };
 
   for (let i = 0; i < flags.maxBatches; i += 1) {
-    const merged = store.mergeWithSkills(skills);
-    const pendingSkills = merged.items.filter(it => {
-      if (!it.enabled) return false;
-      if (!flags.includeBackground && (it.triggerMode === 'auto' || it.copilotRole === 'background')) return false;
-      return it.guideStatus !== 'fresh';
-    });
+    if (i > 0) merged = store.mergeWithSkills(skills);
+    const pendingSkills = filterPending(merged.items, false);
     if (pendingSkills.length === 0) {
       lastResult = { ...lastResult, remainingPending: 0 };
       break;

@@ -23,19 +23,56 @@ import {
   stripMarkdownLinksForPrompt
 } from '../lib/predictor.mjs';
 
+function writeTranscript(appDataDir, convId, lines) {
+  const logsDir = join(appDataDir, 'brain', convId, '.system_generated', 'logs');
+  mkdirSync(logsDir, { recursive: true });
+  const body = lines.map(l => (typeof l === 'string' ? l : JSON.stringify(l))).join('\n');
+  writeFileSync(join(logsDir, 'transcript.jsonl'), `${body}\n`, 'utf8');
+}
+
+function makeSkillItem(name, overrides = {}) {
+  const source = overrides.source || 'global';
+  const pluginPrefix = overrides.pluginName ? `${overrides.pluginName}/` : '';
+  return {
+    id: overrides.id || `${source}:${pluginPrefix}${name}`,
+    name,
+    displayTitle: name,
+    slashCommand: `/${name}`,
+    source,
+    pluginName: '',
+    workspaceName: '',
+    triggerMode: 'both',
+    enabled: true,
+    filePath: `/skills/${name}/SKILL.md`,
+    displaySummary: name,
+    ...overrides
+  };
+}
+
+function geminiOkResponse(payload) {
+  const text = typeof payload === 'string' ? payload : JSON.stringify(payload);
+  return {
+    ok: true,
+    json: async () => ({ candidates: [{ content: { parts: [{ text }] } }] })
+  };
+}
+
+const EGO_BROWSER_ITEM = makeSkillItem('ego-browser', {
+  displayTitle: '浏览器',
+  displaySummary: '浏览器'
+});
+
 test('readConversationDigest extracts USER_INPUT, double-quoted tool args, touched files, and used skills', () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-predict-digest-'));
   try {
     const convId = 'conv-abc-123';
-    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(logsDir, { recursive: true });
-    const lines = [
-      JSON.stringify({
+    writeTranscript(root, convId, [
+      {
         step_index: 0,
         type: 'USER_INPUT',
         content: '<USER_REQUEST>\n帮我用 /better-ui 优化侧边栏按钮\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>'
-      }),
-      JSON.stringify({
+      },
+      {
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
@@ -44,15 +81,14 @@ test('readConversationDigest extracts USER_INPUT, double-quoted tool args, touch
           { name: 'edit_file', args: { Path: '"/Users/demo/project/lib/native-composer-widget.mjs"' } },
           { name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"Run unit tests"' } }
         ]
-      }),
-      JSON.stringify({
+      },
+      {
         step_index: 2,
         type: 'PLANNER_RESPONSE',
         content: '已经优化好侧边栏按钮样式。'
-      }),
+      },
       'malformed-json-line'
-    ];
-    writeFileSync(join(logsDir, 'transcript.jsonl'), `${lines.join('\n')}\n`, 'utf8');
+    ]);
 
     const digest = readConversationDigest(convId, {
       appDataDir: root,
@@ -76,23 +112,19 @@ test('readConversationDigest extracts USER_INPUT, double-quoted tool args, touch
     assert.equal(bad.exists, false);
 
     const mentionId = 'conv-compact-mention';
-    const mentionDir = join(root, 'brain', mentionId, '.system_generated', 'logs');
-    mkdirSync(mentionDir, { recursive: true });
-    writeFileSync(join(mentionDir, 'transcript.jsonl'), [
-      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nShould I run /compact now?\n</USER_REQUEST>' }),
-      JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', content: 'Not yet.' })
-    ].join('\n'), 'utf8');
+    writeTranscript(root, mentionId, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nShould I run /compact now?\n</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', content: 'Not yet.' }
+    ]);
     const mentionDigest = readConversationDigest(mentionId, { appDataDir: root });
     assert.equal(mentionDigest.hasCompacted, false);
     assert.equal(mentionDigest.turnsSinceLastCompact, 1);
 
     const cmdId = 'conv-compact-cmd';
-    const cmdDir = join(root, 'brain', cmdId, '.system_generated', 'logs');
-    mkdirSync(cmdDir, { recursive: true });
-    writeFileSync(join(cmdDir, 'transcript.jsonl'), [
-      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nFirst turn\n</USER_REQUEST>' }),
-      JSON.stringify({ step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n/compact keep summary\n</USER_REQUEST>' })
-    ].join('\n'), 'utf8');
+    writeTranscript(root, cmdId, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\nFirst turn\n</USER_REQUEST>' },
+      { step_index: 1, type: 'USER_INPUT', content: '<USER_REQUEST>\n/compact keep summary\n</USER_REQUEST>' }
+    ]);
     const cmdDigest = readConversationDigest(cmdId, { appDataDir: root });
     assert.equal(cmdDigest.hasCompacted, true);
     assert.equal(cmdDigest.compactCount, 1);
@@ -100,28 +132,26 @@ test('readConversationDigest extracts USER_INPUT, double-quoted tool args, touch
 
     // Signal-to-noise, large/truncated outputs, image reads/inline images, and reset on /compact
     const noiseId = 'conv-noise-images';
-    const noiseDir = join(root, 'brain', noiseId, '.system_generated', 'logs');
-    mkdirSync(noiseDir, { recursive: true });
-    writeFileSync(join(noiseDir, 'transcript.jsonl'), [
-      JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n分析截图\n</USER_REQUEST>' }),
-      JSON.stringify({
+    writeTranscript(root, noiseId, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n分析截图\n</USER_REQUEST>' },
+      {
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         content: '',
         tool_calls: [{ name: 'read_file', args: { Path: '/tmp/old-shot.png' } }]
-      }),
-      JSON.stringify({ step_index: 2, type: 'GENERIC', content: 'x'.repeat(5000), truncated_fields: ['content'] }),
-      JSON.stringify({ step_index: 3, type: 'USER_INPUT', content: '<USER_REQUEST>\n/compact 清理旧图与日志\n</USER_REQUEST>' }),
-      JSON.stringify({ step_index: 4, type: 'USER_INPUT', content: '<USER_REQUEST>\n看下这张新截图\n</USER_REQUEST>' }),
-      JSON.stringify({
+      },
+      { step_index: 2, type: 'GENERIC', content: 'x'.repeat(5000), truncated_fields: ['content'] },
+      { step_index: 3, type: 'USER_INPUT', content: '<USER_REQUEST>\n/compact 清理旧图与日志\n</USER_REQUEST>' },
+      { step_index: 4, type: 'USER_INPUT', content: '<USER_REQUEST>\n看下这张新截图\n</USER_REQUEST>' },
+      {
         step_index: 5,
         type: 'PLANNER_RESPONSE',
         content: '',
         tool_calls: [{ name: 'read_file', args: { Path: '/tmp/new-shot.webp' } }]
-      }),
-      JSON.stringify({ step_index: 6, type: 'GENERIC', content: `data:image/png;base64,AAA ${'y'.repeat(4200)}` }),
-      JSON.stringify({ step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', content: '新截图已分析完毕。' })
-    ].join('\n'), 'utf8');
+      },
+      { step_index: 6, type: 'GENERIC', content: `data:image/png;base64,AAA ${'y'.repeat(4200)}` },
+      { step_index: 7, type: 'PLANNER_RESPONSE', status: 'DONE', content: '新截图已分析完毕。' }
+    ]);
     const noiseDigest = readConversationDigest(noiseId, { appDataDir: root });
     assert.equal(noiseDigest.compactCount, 1);
     assert.equal(noiseDigest.turnsSinceLastCompact, 1);
@@ -135,32 +165,15 @@ test('readConversationDigest extracts USER_INPUT, double-quoted tool args, touch
 
 test('parsePredictionResponse handles raw JSON, fenced JSON, name fallback, and deduplication', () => {
   const mergedItems = [
-    {
-      id: 'global:ego-browser',
-      name: 'ego-browser',
-      displayTitle: '浏览器自动化',
-      slashCommand: '/ego-browser',
-      source: 'global',
-      pluginName: '',
-      workspaceName: '',
-      triggerMode: 'both',
-      enabled: true,
-      filePath: '/skills/ego-browser/SKILL.md',
-      displaySummary: '打开页面实测 UI'
-    },
-    {
+    makeSkillItem('ego-browser', { displayTitle: '浏览器自动化', displaySummary: '打开页面实测 UI' }),
+    makeSkillItem('pstack-unslop', {
       id: 'plugin:agy-pstack/pstack-unslop',
-      name: 'pstack-unslop',
       displayTitle: '代码去冗余',
-      slashCommand: '/pstack-unslop',
       source: 'plugin',
       pluginName: 'pstack',
-      workspaceName: '',
       triggerMode: 'manual',
-      enabled: true,
-      filePath: '/skills/pstack-unslop/SKILL.md',
       displaySummary: '清理代码冗余'
-    }
+    })
   ];
 
   const fencedReply = `Here is the JSON:\n\`\`\`json
@@ -190,8 +203,8 @@ test('parsePredictionResponse handles raw JSON, fenced JSON, name fallback, and 
 
   const fourItems = [
     ...mergedItems,
-    { id: 'global:s3', name: 's3', displayTitle: 'S3', slashCommand: '/s3', source: 'global', enabled: true, filePath: '/s3/SKILL.md', displaySummary: 'S3' },
-    { id: 'global:s4', name: 's4', displayTitle: 'S4', slashCommand: '/s4', source: 'global', enabled: true, filePath: '/s4/SKILL.md', displaySummary: 'S4' }
+    makeSkillItem('s3', { displayTitle: 'S3', displaySummary: 'S3', filePath: '/s3/SKILL.md' }),
+    makeSkillItem('s4', { displayTitle: 'S4', displaySummary: 'S4', filePath: '/s4/SKILL.md' })
   ];
   const cappedParsed = parsePredictionResponse(JSON.stringify({
     stage: '多候选场景',
@@ -484,10 +497,7 @@ test('callGeminiApi and callOpenAiCompatibleApi send expected headers and parse 
     disableThinking: true,
     fetchImpl: async (_url, init) => {
       flashBody = JSON.parse(init.body);
-      return {
-        ok: true,
-        json: async () => ({ candidates: [{ content: { parts: [{ text: '{}' }] } }] })
-      };
+      return geminiOkResponse({});
     }
   });
   assert.deepEqual(flashBody?.generationConfig?.thinkingConfig, { thinkingBudget: 0 });
@@ -499,10 +509,7 @@ test('callGeminiApi and callOpenAiCompatibleApi send expected headers and parse 
     disableThinking: true,
     fetchImpl: async (_url, init) => {
       proBody = JSON.parse(init.body);
-      return {
-        ok: true,
-        json: async () => ({ candidates: [{ content: { parts: [{ text: '{}' }] } }] })
-      };
+      return geminiOkResponse({});
     }
   });
   assert.equal('thinkingConfig' in (proBody?.generationConfig || {}), false);
@@ -514,10 +521,7 @@ test('callGeminiApi and callOpenAiCompatibleApi send expected headers and parse 
     disableThinking: false,
     fetchImpl: async (_url, init) => {
       defaultThinkBody = JSON.parse(init.body);
-      return {
-        ok: true,
-        json: async () => ({ candidates: [{ content: { parts: [{ text: '{}' }] } }] })
-      };
+      return geminiOkResponse({});
     }
   });
   assert.equal('thinkingConfig' in (defaultThinkBody?.generationConfig || {}), false);
@@ -546,13 +550,9 @@ test('createSkillPredictor caches by transcript signature and deduplicates concu
   const root = mkdtempSync(join(tmpdir(), 'agy-predict-orch-'));
   try {
     const convId = 'conv-cache-1';
-    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(logsDir, { recursive: true });
-    writeFileSync(join(logsDir, 'transcript.jsonl'), `${JSON.stringify({
-      step_index: 0,
-      type: 'USER_INPUT',
-      content: '<USER_REQUEST>\n测试缓存\n</USER_REQUEST>'
-    })}\n`, 'utf8');
+    writeTranscript(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', content: '<USER_REQUEST>\n测试缓存\n</USER_REQUEST>' }
+    ]);
 
     let llmCalls = 0;
     const predictor = createSkillPredictor({
@@ -562,42 +562,19 @@ test('createSkillPredictor caches by transcript signature and deduplicates concu
       fetchImpl: async () => {
         llmCalls += 1;
         await new Promise(r => setTimeout(r, 20));
-        return {
-          ok: true,
-          json: async () => ({
-            candidates: [{
-              content: {
-                parts: [{
-                  text: JSON.stringify({
-                    stage: '测试中',
-                    predictions: [{
-                      id: 'global:ego-browser',
-                      confidence: 'high',
-                      reason: '测试推荐理由',
-                      prompt: '/ego-browser 检查页面'
-                    }]
-                  })
-                }]
-              }
-            }]
-          })
-        };
+        return geminiOkResponse({
+          stage: '测试中',
+          predictions: [{
+            id: 'global:ego-browser',
+            confidence: 'high',
+            reason: '测试推荐理由',
+            prompt: '/ego-browser 检查页面'
+          }]
+        });
       }
     });
 
-    const items = [{
-      id: 'global:ego-browser',
-      name: 'ego-browser',
-      displayTitle: '浏览器',
-      slashCommand: '/ego-browser',
-      source: 'global',
-      pluginName: '',
-      workspaceName: '',
-      triggerMode: 'both',
-      enabled: true,
-      filePath: '/skills/ego-browser/SKILL.md',
-      displaySummary: '浏览器'
-    }];
+    const items = [EGO_BROWSER_ITEM];
 
     const promptPreview = buildPredictionPrompt(readConversationDigest(convId, { appDataDir: root }), items);
     assert.match(promptPreview, /global:ego-browser/);
@@ -633,12 +610,7 @@ test('createSkillPredictor caches by transcript signature and deduplicates concu
       env: { GEMINI_API_KEY: 'AIza-mock' },
       fetchImpl: async url => {
         requestedUrls.push(url);
-        return {
-          ok: true,
-          json: async () => ({
-            candidates: [{ content: { parts: [{ text: '{"ok":true}' }] } }]
-          })
-        };
+        return geminiOkResponse({ ok: true });
       }
     });
     const defRes = await routedPredictor.invokeModel('hello');
@@ -725,12 +697,7 @@ test('buildGuideGenerationPrompt, parseGeneratedGuidesResponse, and predictor.ge
       dataDir: join(root, 'data'),
       appDataDir: root,
       env: { GEMINI_API_KEY: 'AIza-mock' },
-      fetchImpl: async () => ({
-        ok: true,
-        json: async () => ({
-          candidates: [{ content: { parts: [{ text: rawReply }] } }]
-        })
-      })
+      fetchImpl: async () => geminiOkResponse(rawReply)
     });
 
     const genRes = await predictor.generateGuides({
@@ -752,32 +719,33 @@ test('buildGuideGenerationPrompt, parseGeneratedGuidesResponse, and predictor.ge
       fetchImpl: async () => {
         splitCall += 1;
         if (splitCall === 1) {
-          return {
-            ok: true,
-            json: async () => ({
-              candidates: [{ content: { parts: [{ text: 'not-valid-json' }] } }]
-            })
-          };
+          return geminiOkResponse('not-valid-json');
         }
         const target = splitCall === 2 ? pendingSkills[0] : pendingSkills[1];
-        return {
-          ok: true,
-          json: async () => ({
-            candidates: [{
-              content: {
-                parts: [{
-                  text: `{"guides":{"${target.id}":{"title":"恢复成功","category":"开发与代码","summary":"二分恢复生成",},},}`
-                }]
-              }
-            }]
-          })
-        };
+        return geminiOkResponse(`{"guides":{"${target.id}":{"title":"恢复成功","category":"开发与代码","summary":"二分恢复生成",},},}`);
       }
     });
     const splitRes = await splitPredictor.generateGuides({ pendingSkills, guideStore: store2, limit: 6 });
     assert.equal(splitCall, 3);
     assert.equal(splitRes.generatedCount, 2);
     assert.equal(store2.get('global:ego-browser')?.title, '恢复成功');
+
+    // Single-item failure does not retry a second time
+    let singleFailCalls = 0;
+    const singleFailPredictor = createSkillPredictor({
+      dataDir: join(root, 'data3'),
+      appDataDir: root,
+      env: { GEMINI_API_KEY: 'AIza-mock' },
+      fetchImpl: async () => {
+        singleFailCalls += 1;
+        return geminiOkResponse('not-valid-json');
+      }
+    });
+    await assert.rejects(
+      () => singleFailPredictor.generateGuides({ pendingSkills: [pendingSkills[0]], guideStore: store2, limit: 1 }),
+      /JSON/
+    );
+    assert.equal(singleFailCalls, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -787,11 +755,7 @@ test('readConversationDigest tracks turnCompleted, subagentIds (ignoring run_com
   const root = mkdtempSync(join(tmpdir(), 'agy-predict-turn-'));
   try {
     const convId = 'conv-turn-1';
-    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(logsDir, { recursive: true });
-    const writeLines = lines => {
-      writeFileSync(join(logsDir, 'transcript.jsonl'), `${lines.map(l => JSON.stringify(l)).join('\n')}\n`, 'utf8');
-    };
+    const writeLines = lines => writeTranscript(root, convId, lines);
 
     writeLines([
       { step_index: 0, type: 'USER_INPUT', status: 'DONE', created_at: '2026-12-04T07:00:00Z', content: '<USER_REQUEST>测试</USER_REQUEST>' },
@@ -966,31 +930,7 @@ test('createSkillPredictor gates auto-prediction on subagents, grandchild subage
     const convId = 'conv-main-1';
     const childId = 'conv-child-1';
     const grandId = 'conv-grand-1';
-    for (const id of [convId, childId, grandId]) {
-      mkdirSync(join(root, 'brain', id, '.system_generated', 'logs'), { recursive: true });
-    }
-
-    const writeTranscript = (id, lines) => {
-      writeFileSync(
-        join(root, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl'),
-        `${lines.map(l => JSON.stringify(l)).join('\n')}\n`,
-        'utf8'
-      );
-    };
-
-    const items = [{
-      id: 'global:ego-browser',
-      name: 'ego-browser',
-      displayTitle: '浏览器',
-      slashCommand: '/ego-browser',
-      source: 'global',
-      pluginName: '',
-      workspaceName: '',
-      triggerMode: 'both',
-      enabled: true,
-      filePath: '/skills/ego-browser/SKILL.md',
-      displaySummary: '浏览器'
-    }];
+    const items = [EGO_BROWSER_ITEM];
 
     const convStates = new Map([
       [convId, { runState: 'RUN_STATE_IDLE', updateTime: '2026-12-04T07:00:00Z' }],
@@ -1021,36 +961,25 @@ test('createSkillPredictor gates auto-prediction on subagents, grandchild subage
           };
         }
         llmCalls += 1;
-        return {
-          ok: true,
-          json: async () => ({
-            candidates: [{
-              content: {
-                parts: [{
-                  text: JSON.stringify({
-                    stage: '已完成',
-                    predictions: [{
-                      id: 'global:ego-browser',
-                      confidence: 'high',
-                      reason: '可以验收',
-                      prompt: '/ego-browser 检查一下'
-                    }]
-                  })
-                }]
-              }
-            }]
-          })
-        };
+        return geminiOkResponse({
+          stage: '已完成',
+          predictions: [{
+            id: 'global:ego-browser',
+            confidence: 'high',
+            reason: '可以验收',
+            prompt: '/ego-browser 检查一下'
+          }]
+        });
       }
     });
 
-    writeTranscript(convId, [
+    writeTranscript(root, convId, [
       { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>审查</USER_REQUEST>' },
       { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '启动子代理', tool_calls: [{ name: 'invoke_subagent', args: {} }] },
       { step_index: 2, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{\n  "conversationId": "${childId}"\n}` },
       { step_index: 3, type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待子代理回传。' }
     ]);
-    writeTranscript(childId, [
+    writeTranscript(root, childId, [
       { step_index: 0, type: 'PLANNER_RESPONSE', status: 'DONE', content: '拉起孙子代理', tool_calls: [{ name: 'invoke_subagent', args: {} }] },
       { step_index: 1, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{\n  "conversationId": "${grandId}"\n}` },
       { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: '等待。' }
@@ -1077,7 +1006,7 @@ test('createSkillPredictor gates auto-prediction on subagents, grandchild subage
 
     fakeNow = parentMtime + 60000;
     convStates.set(grandId, { runState: 'RUN_STATE_IDLE', updateTime: new Date(parentMtime - 1000).toISOString() });
-    writeTranscript(convId, [
+    writeTranscript(root, convId, [
       { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>构建</USER_REQUEST>' },
       { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '跑构建', tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm run build"' } }] },
       { step_index: 2, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: conv-main-1/task-2\nTask Description: npm run build\n' },
@@ -1088,7 +1017,7 @@ test('createSkillPredictor gates auto-prediction on subagents, grandchild subage
     assert.equal(status.busyReason, 'background_tasks_running');
     assert.equal(status.activeBackgroundTaskCount, 1);
 
-    writeTranscript(convId, [
+    writeTranscript(root, convId, [
       { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>改代码</USER_REQUEST>' },
       { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '请审阅计划', tool_calls: [{ name: 'exit_plan_mode', args: { plan: '...' } }] }
     ]);
@@ -1100,7 +1029,7 @@ test('createSkillPredictor gates auto-prediction on subagents, grandchild subage
     assert.equal(manualDuringIncomplete.predictions[0].id, 'global:ego-browser');
     assert.equal(llmCalls, 1);
 
-    writeTranscript(convId, [
+    writeTranscript(root, convId, [
       { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>启动并测试</USER_REQUEST>' },
       { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '启动 dev', tool_calls: [{ name: 'run_command', args: { CommandLine: '"pnpm dev"', IsDaemon: 'true' } }] },
       { step_index: 2, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task with task id: conv-main-1/task-2\nTask Description: pnpm dev\n' },
@@ -1131,16 +1060,11 @@ test('createSkillPredictor skips auto-prediction on subagent conversations while
   try {
     const parentId = 'conv-parent-root';
     const subId = 'conv-sub-only';
-    mkdirSync(join(root, 'brain', subId, '.system_generated', 'logs'), { recursive: true });
-    writeFileSync(
-      join(root, 'brain', subId, '.system_generated', 'logs', 'transcript.jsonl'),
-      `${[
-        { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>审查子任务</USER_REQUEST>' },
-        { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '回传结果', tool_calls: [{ name: 'send_message', args: { Recipient: `"${parentId}"`, Message: 'done' } }] },
-        { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: '已向父对话汇报结果。' }
-      ].map(l => JSON.stringify(l)).join('\n')}\n`,
-      'utf8'
-    );
+    writeTranscript(root, subId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>审查子任务</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '回传结果', tool_calls: [{ name: 'send_message', args: { Recipient: `"${parentId}"`, Message: 'done' } }] },
+      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: '已向父对话汇报结果。' }
+    ]);
 
     const queriedConvIds = [];
     let llmCalls = 0;
@@ -1167,42 +1091,19 @@ test('createSkillPredictor skips auto-prediction on subagent conversations while
           };
         }
         llmCalls += 1;
-        return {
-          ok: true,
-          json: async () => ({
-            candidates: [{
-              content: {
-                parts: [{
-                  text: JSON.stringify({
-                    stage: '子任务完成',
-                    predictions: [{
-                      id: 'global:ego-browser',
-                      confidence: 'high',
-                      reason: '手动预测可用',
-                      prompt: '/ego-browser 验收一下'
-                    }]
-                  })
-                }]
-              }
-            }]
-          })
-        };
+        return geminiOkResponse({
+          stage: '子任务完成',
+          predictions: [{
+            id: 'global:ego-browser',
+            confidence: 'high',
+            reason: '手动预测可用',
+            prompt: '/ego-browser 验收一下'
+          }]
+        });
       }
     });
 
-    const items = [{
-      id: 'global:ego-browser',
-      name: 'ego-browser',
-      displayTitle: '浏览器',
-      slashCommand: '/ego-browser',
-      source: 'global',
-      pluginName: '',
-      workspaceName: '',
-      triggerMode: 'both',
-      enabled: true,
-      filePath: '/skills/ego-browser/SKILL.md',
-      displaySummary: '浏览器'
-    }];
+    const items = [EGO_BROWSER_ITEM];
 
     const status = await predictor.getStatus({ conversationId: subId });
     assert.equal(status.isSubagentConversation, true);
@@ -1229,17 +1130,13 @@ test('readConversationDigest and buildPredictionPrompt distinguish read-only ins
   const root = mkdtempSync(join(tmpdir(), 'agy-predict-edits-'));
   try {
     const convId = 'conv-ro-vs-edit';
-    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(logsDir, { recursive: true });
     const scratchPath = join(root, 'brain', convId, 'scratch', 'inspect.mjs');
 
     const longStart = '排查发现分页数量固定为15条。' + '说明'.repeat(220);
     const longEnd = '如果你希望优化这里，可以告诉我你的偏好再开始改。';
     const fullReply = `${longStart}${longEnd}`;
 
-    const writeLines = lines => {
-      writeFileSync(join(logsDir, 'transcript.jsonl'), `${lines.map(l => JSON.stringify(l)).join('\n')}\n`, 'utf8');
-    };
+    const writeLines = lines => writeTranscript(root, convId, lines);
 
     writeLines([
       {
@@ -1279,19 +1176,7 @@ test('readConversationDigest and buildPredictionPrompt distinguish read-only ins
       }
     ]);
 
-    const items = [{
-      id: 'global:ego-browser',
-      name: 'ego-browser',
-      displayTitle: '浏览器自动化',
-      slashCommand: '/ego-browser',
-      source: 'global',
-      pluginName: '',
-      workspaceName: '',
-      triggerMode: 'both',
-      enabled: true,
-      filePath: '/skills/ego-browser/SKILL.md',
-      displaySummary: '浏览器检查'
-    }];
+    const items = [makeSkillItem('ego-browser', { displayTitle: '浏览器自动化', displaySummary: '浏览器检查' })];
 
     const roDigest = readConversationDigest(convId, { appDataDir: root });
     assert.equal(roDigest.userMessages.length, 1);
@@ -1367,59 +1252,32 @@ test('prediction excludes passive-only (auto) skills from prompt catalog, parsed
   const root = mkdtempSync(join(tmpdir(), 'agy-predict-exclude-auto-'));
   try {
     const convId = 'conv-exclude-auto';
-    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(logsDir, { recursive: true });
-    writeFileSync(
-      join(logsDir, 'transcript.jsonl'),
-      `${JSON.stringify({
-        step_index: 0,
-        type: 'USER_INPUT',
-        status: 'DONE',
-        content: '<USER_REQUEST>帮我整理对话并检查页面布局</USER_REQUEST>'
-      })}\n${JSON.stringify({
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        content: '好的，先确认需要处理的页面和对话范围。'
-      })}\n`,
-      'utf8'
-    );
+    writeTranscript(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>帮我整理对话并检查页面布局</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '好的，先确认需要处理的页面和对话范围。' }
+    ]);
 
     const digest = readConversationDigest(convId, { appDataDir: root });
     const items = [
-      {
-        id: 'builtin:conversations',
-        name: 'conversations',
+      makeSkillItem('conversations', {
         displayTitle: '会话管理',
         slashCommand: '',
         source: 'builtin',
         triggerMode: 'auto',
-        enabled: true,
         filePath: '/builtin/conversations/SKILL.md',
         displaySummary: '被动会话管理工具'
-      },
-      {
-        id: 'global:better-layout',
-        name: 'better-layout',
+      }),
+      makeSkillItem('better-layout', {
         displayTitle: '页面布局',
-        slashCommand: '/better-layout',
-        source: 'global',
-        triggerMode: 'both',
-        enabled: true,
         filePath: '/global/better-layout/SKILL.md',
         displaySummary: '优化页面布局'
-      },
-      {
-        id: 'global:interface-review',
-        name: 'interface-review',
+      }),
+      makeSkillItem('interface-review', {
         displayTitle: '界面评审',
-        slashCommand: '/interface-review',
-        source: 'global',
         triggerMode: 'manual',
-        enabled: true,
         filePath: '/global/interface-review/SKILL.md',
         displaySummary: '评审界面设计'
-      }
+      })
     ];
 
     const prompt = buildPredictionPrompt(digest, items);
@@ -1471,87 +1329,49 @@ test('prediction excludes background copilotRole skills, prioritizes manual skil
   const root = mkdtempSync(join(tmpdir(), 'agy-predict-bg-role-'));
   try {
     const convId = 'conv-bg-role';
-    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(logsDir, { recursive: true });
-    writeFileSync(
-      join(logsDir, 'transcript.jsonl'),
-      `${JSON.stringify({
-        step_index: 0,
-        type: 'USER_INPUT',
-        status: 'DONE',
-        content: '<USER_REQUEST>帮我做网页验收并检查代码</USER_REQUEST>'
-      })}\n${JSON.stringify({
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        content: '已完成初步代码梳理。'
-      })}\n`,
-      'utf8'
-    );
+    writeTranscript(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>帮我做网页验收并检查代码</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '已完成初步代码梳理。' }
+    ]);
 
     const digest = readConversationDigest(convId, { appDataDir: root });
     const items = [
-      {
-        id: 'global:ego-browser',
-        name: 'ego-browser',
+      makeSkillItem('ego-browser', {
         displayTitle: 'Ego 浏览器',
-        slashCommand: '/ego-browser',
-        source: 'global',
-        triggerMode: 'both',
         copilotRole: 'background',
-        enabled: true,
         filePath: '/global/ego-browser/SKILL.md',
         displaySummary: '规则强制使用的浏览器规范'
-      },
-      {
-        id: 'builtin:swarm_monitor',
-        name: 'swarm_monitor',
+      }),
+      makeSkillItem('swarm_monitor', {
         displayTitle: '群组监控',
         slashCommand: '',
         source: 'builtin',
-        triggerMode: 'both',
         internalOnly: true,
         copilotRole: 'action',
-        enabled: true,
         filePath: '/builtin/swarm_monitor/SKILL.md',
         displaySummary: '仅限内部监控worker'
-      },
-      {
+      }),
+      makeSkillItem('skill-guide', {
         id: 'plugin:agy-skill-guide/skill-guide',
-        name: 'skill-guide',
         displayTitle: 'Skill 说明书',
-        slashCommand: '/skill-guide',
         source: 'plugin',
-        triggerMode: 'both',
         copilotRole: 'action',
-        enabled: true,
         filePath: '/plugin/skill-guide/SKILL.md',
         displaySummary: '自身说明书技能'
-      },
-      {
-        id: 'global:better-ui',
-        name: 'better-ui',
+      }),
+      makeSkillItem('better-ui', {
         displayTitle: 'UI 精修',
-        slashCommand: '/better-ui',
-        source: 'global',
-        triggerMode: 'both',
         copilotRole: 'action',
-        enabled: true,
         filePath: '/global/better-ui/SKILL.md',
         displaySummary: '细节打磨'
-      },
-      {
-        id: 'global:interface-review',
-        name: 'interface-review',
+      }),
+      makeSkillItem('interface-review', {
         displayTitle: '界面评审',
-        slashCommand: '/interface-review',
-        source: 'global',
         triggerMode: 'manual',
         copilotRole: 'action',
-        enabled: true,
         filePath: '/global/interface-review/SKILL.md',
         displaySummary: '手动触发的界面评审'
-      }
+      })
     ];
 
     const prompt = buildPredictionPrompt(digest, items);
@@ -1642,11 +1462,9 @@ test('readConversationDigest tracks agy-fast apply_edits scale and refinePredict
   const root = mkdtempSync(join(tmpdir(), 'agy-predict-scale-'));
   try {
     const convTiny = 'conv-tiny-edit';
-    const logsTiny = join(root, 'brain', convTiny, '.system_generated', 'logs');
-    mkdirSync(logsTiny, { recursive: true });
-    writeFileSync(join(logsTiny, 'transcript.jsonl'), [
-      JSON.stringify({ step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>把按钮文案从确定改成保存</USER_REQUEST>' }),
-      JSON.stringify({
+    writeTranscript(root, convTiny, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>把按钮文案从确定改成保存</USER_REQUEST>' },
+      {
         step_index: 1,
         type: 'PLANNER_RESPONSE',
         status: 'DONE',
@@ -1660,9 +1478,9 @@ test('readConversationDigest tracks agy-fast apply_edits scale and refinePredict
             }
           }
         ]
-      }),
-      JSON.stringify({ step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: '已将按钮文案修改为「保存」。' })
-    ].join('\n'), 'utf8');
+      },
+      { step_index: 2, type: 'PLANNER_RESPONSE', status: 'DONE', content: '已将按钮文案修改为「保存」。' }
+    ]);
 
     const tinyDigest = readConversationDigest(convTiny, { appDataDir: root });
     assert.equal(tinyDigest.hasCodeEditsInCurrentTurn, true);
@@ -1672,47 +1490,30 @@ test('readConversationDigest tracks agy-fast apply_edits scale and refinePredict
     assert.equal(tinyDigest.changeScaleInConversation, 'tiny');
 
     const items = [
-      {
+      makeSkillItem('pstack-interrogate', {
         id: 'plugin:agy-pstack/pstack-interrogate',
-        name: 'pstack-interrogate',
         displayTitle: 'Pstack 敌意代码审查',
-        slashCommand: '/pstack-interrogate',
         source: 'plugin',
         triggerMode: 'manual',
         copilotRole: 'action',
         taskWeight: 'heavy',
-        enabled: true,
-        filePath: '/skills/pstack-interrogate/SKILL.md',
         displaySummary: '对抗性代码审查',
         displayWhenNotToUse: '单行小修小补无需使用',
         displayDistinction: '重型实测审查'
-      },
-      {
-        id: 'global:interface-review',
-        name: 'interface-review',
+      }),
+      makeSkillItem('interface-review', {
         displayTitle: '界面改动质量审查',
-        slashCommand: '/interface-review',
-        source: 'global',
         triggerMode: 'manual',
         copilotRole: 'action',
         taskWeight: 'heavy',
-        enabled: true,
-        filePath: '/skills/interface-review/SKILL.md',
         displaySummary: '全面界面质量审查'
-      },
-      {
-        id: 'global:better-writing',
-        name: 'better-writing',
+      }),
+      makeSkillItem('better-writing', {
         displayTitle: '界面文案优化',
-        slashCommand: '/better-writing',
-        source: 'global',
-        triggerMode: 'both',
         copilotRole: 'action',
         taskWeight: 'light',
-        enabled: true,
-        filePath: '/skills/better-writing/SKILL.md',
         displaySummary: '按钮与提示文案润色'
-      }
+      })
     ];
 
     const tinyPrompt = buildPredictionPrompt(tinyDigest, items);
@@ -1759,23 +1560,12 @@ test('readConversationDigest tracks agy-fast apply_edits scale and refinePredict
       dataDir: root,
       appDataDir: root,
       env: { GEMINI_API_KEY: 'AIza-mock' },
-      fetchImpl: async () => ({
-        ok: true,
-        json: async () => ({
-          candidates: [{
-            content: {
-              parts: [{
-                text: JSON.stringify({
-                  stage: '修改按钮文案',
-                  predictions: [
-                    { id: 'plugin:agy-pstack/pstack-interrogate', confidence: 'high', reason: '刚改完代码做审查', prompt: '/pstack-interrogate' },
-                    { id: 'global:better-writing', confidence: 'medium', reason: '可顺带检查按钮文案风格', prompt: '/better-writing' }
-                  ]
-                })
-              }]
-            }
-          }]
-        })
+      fetchImpl: async () => geminiOkResponse({
+        stage: '修改按钮文案',
+        predictions: [
+          { id: 'plugin:agy-pstack/pstack-interrogate', confidence: 'high', reason: '刚改完代码做审查', prompt: '/pstack-interrogate' },
+          { id: 'global:better-writing', confidence: 'medium', reason: '可顺带检查按钮文案风格', prompt: '/better-writing' }
+        ]
       })
     });
 
@@ -1896,50 +1686,29 @@ test('parsePredictionResponse, buildPredictionPrompt, and cached predictions enf
   const root = mkdtempSync(join(tmpdir(), 'agy-predict-leading-slash-'));
   try {
     const convId = 'conv-leading-slash';
-    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
-    mkdirSync(logsDir, { recursive: true });
-    writeFileSync(
-      join(logsDir, 'transcript.jsonl'),
-      `${JSON.stringify({
-        step_index: 0,
-        type: 'USER_INPUT',
-        status: 'DONE',
-        content: '<USER_REQUEST>想先梳理两套重构架构方案</USER_REQUEST>'
-      })}\n${JSON.stringify({
-        step_index: 1,
-        type: 'PLANNER_RESPONSE',
-        status: 'DONE',
-        content: '我们可以先分析当前模块边界。'
-      })}\n`,
-      'utf8'
-    );
+    writeTranscript(root, convId, [
+      { step_index: 0, type: 'USER_INPUT', status: 'DONE', content: '<USER_REQUEST>想先梳理两套重构架构方案</USER_REQUEST>' },
+      { step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', content: '我们可以先分析当前模块边界。' }
+    ]);
 
     const items = [
-      {
+      makeSkillItem('pstack-architect', {
         id: 'plugin:agy-pstack/pstack-architect',
-        name: 'pstack-architect',
         displayTitle: '架构对比',
-        slashCommand: '/pstack-architect',
         source: 'plugin',
         pluginName: 'agy-pstack',
         triggerMode: 'manual',
         copilotRole: 'action',
-        enabled: true,
         filePath: '/plugins/agy-pstack/skills/pstack-architect/SKILL.md',
         displaySummary: '对比两套架构方案'
-      },
-      {
-        id: 'global:auto-helper',
-        name: 'auto-helper',
+      }),
+      makeSkillItem('auto-helper', {
         displayTitle: '自动助手',
         slashCommand: '',
-        source: 'global',
-        triggerMode: 'both',
         copilotRole: 'action',
-        enabled: true,
         filePath: '/global/auto-helper/SKILL.md',
         displaySummary: '无斜杠命令技能'
-      }
+      })
     ];
 
     const digest = readConversationDigest(convId, { appDataDir: root });
