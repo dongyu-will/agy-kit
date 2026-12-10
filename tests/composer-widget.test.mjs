@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { buildInjectedSource, devToolsPortFile, isHubTarget, startCdpHost } from '../lib/cdp-host.mjs';
-import { extractConversationIdFromPath, insertPromptIntoComposer, insertTextIntoComposer } from '../lib/native-composer-widget.mjs';
+import { extractConversationIdFromPath, insertPromptIntoComposer, insertTextIntoComposer, normalizeLeadingSlashPrompt } from '../lib/native-composer-widget.mjs';
 import { resolveProjectWorkspaceDirs } from '../lib/scanner.mjs';
 
 function encodeWsTextFrame(text) {
@@ -290,7 +290,7 @@ test('startCdpHost validates native-composer-widget.mjs on reinject and preserve
   const libDir = join(dir, 'lib');
   mkdirSync(libDir, { recursive: true });
   const srcLibDir = new URL('../lib/', import.meta.url).pathname;
-  for (const f of ['ui-tokens.mjs', 'native-sidebar-rail.mjs', 'native-empty-workspaces.mjs', 'native-topbar-tabs.mjs', 'native-browser-toolbar.mjs', 'native-control-page.mjs', 'client-runtime.js']) {
+  for (const f of ['ui-tokens.mjs', 'native-sidebar-rail.mjs', 'native-empty-workspaces.mjs', 'native-topbar-tabs.mjs', 'native-browser-toolbar.mjs', 'native-terminal-page.mjs', 'native-control-page.mjs', 'client-runtime.js']) {
     copyFileSync(join(srcLibDir, f), join(libDir, f));
   }
   const widgetPath = join(libDir, 'native-composer-widget.mjs');
@@ -1552,7 +1552,7 @@ test('createComposerSkillWidget renders Context Advisor card, inserts /compact f
   }
 });
 
-function createLexicalMockEnv({ initialText = '', trailingSpaceOnMention = true, menuMounted = true, doubleBuffered = false } = {}) {
+function createLexicalMockEnv({ initialText = '', trailingSpaceOnMention = true, menuMounted = true, doubleBuffered = false, populateInitialOptions = false } = {}) {
   const nodes = initialText
     ? [{ text: initialText, type: 'text' }]
     : [];
@@ -1615,7 +1615,8 @@ function createLexicalMockEnv({ initialText = '', trailingSpaceOnMention = true,
     makeOpt('slashCommand', 'compact-extra'),
     makeOpt('slashCommand', 'compact'),
     makeOpt('recipe', 'interface-review'),
-    makeOpt('recipe', 'pstack-blast-radius')
+    makeOpt('recipe', 'pstack-blast-radius'),
+    makeOpt('recipe', 'pstack-architect')
   ];
 
   const menuProps = menuMounted ? {
@@ -1645,7 +1646,7 @@ function createLexicalMockEnv({ initialText = '', trailingSpaceOnMention = true,
   } : null;
 
   const pluginProps = {
-    options: [],
+    options: populateInitialOptions ? [...allOptions] : [],
     triggerFn: p => (p ? ['/', p] : null),
     onQueryChange(q) {
       queryChanges.push(q);
@@ -1912,4 +1913,283 @@ test('createComposerSkillWidget lights up .has-pred dot only when high-confidenc
   } finally {
     dom.restore(widget);
   }
+});
+
+test('normalizeLeadingSlashPrompt and insertPromptIntoComposer hoist inline or missing slash commands', async () => {
+  assert.equal(normalizeLeadingSlashPrompt('使用 `/pstack-architect` 先梳理两套方案', '/pstack-architect'), '/pstack-architect 先梳理两套方案');
+  assert.equal(normalizeLeadingSlashPrompt('先梳理两套方案', '/pstack-architect'), '/pstack-architect 先梳理两套方案');
+  assert.equal(normalizeLeadingSlashPrompt('查看 /Users/foo/pstack-architect/SKILL.md', '/pstack-architect'), '/pstack-architect 查看 /Users/foo/pstack-architect/SKILL.md');
+  assert.equal(normalizeLeadingSlashPrompt('无命令纯文本', ''), '无命令纯文本');
+
+  // 1. Explicit slashCommand option hoists inline slash even when initial plugin options are empty
+  const explicitInlineEnv = createLexicalMockEnv({ trailingSpaceOnMention: true, populateInitialOptions: false });
+  assert.equal(
+    await insertPromptIntoComposer(
+      explicitInlineEnv.card,
+      '使用 `/pstack-architect` 先梳理两套方案',
+      undefined,
+      { pollMs: 5, timeoutMs: 80, slashCommand: '/pstack-architect' }
+    ),
+    true
+  );
+  assert.deepEqual(explicitInlineEnv.selectedMentions, ['pstack-architect']);
+  assert.equal(explicitInlineEnv.getJoinedText(), '[mention:/pstack-architect] 先梳理两套方案');
+
+  // 2. Explicit slashCommand option prepends missing slash command
+  const explicitMissingEnv = createLexicalMockEnv({ trailingSpaceOnMention: true, populateInitialOptions: false });
+  assert.equal(
+    await insertPromptIntoComposer(
+      explicitMissingEnv.card,
+      '先梳理两套方案',
+      undefined,
+      { pollMs: 5, timeoutMs: 80, slashCommand: '/pstack-architect' }
+    ),
+    true
+  );
+  assert.deepEqual(explicitMissingEnv.selectedMentions, ['pstack-architect']);
+  assert.equal(explicitMissingEnv.getJoinedText(), '[mention:/pstack-architect] 先梳理两套方案');
+
+  // 3. Without slashCommand option, known inline slash command in plugin options is hoisted
+  const autoHoistEnv = createLexicalMockEnv({ trailingSpaceOnMention: true, populateInitialOptions: true });
+  assert.equal(
+    await insertPromptIntoComposer(
+      autoHoistEnv.card,
+      '使用 /pstack-blast-radius 检查影响',
+      undefined,
+      { pollMs: 5, timeoutMs: 80 }
+    ),
+    true
+  );
+  assert.deepEqual(autoHoistEnv.selectedMentions, ['pstack-blast-radius']);
+  assert.equal(autoHoistEnv.getJoinedText(), '[mention:/pstack-blast-radius] 检查影响');
+
+  // 4. Without slashCommand option, file path is NOT treated as a slash command or mangled
+  const pathEnv = createLexicalMockEnv({ trailingSpaceOnMention: true, populateInitialOptions: true });
+  assert.equal(
+    await insertPromptIntoComposer(
+      pathEnv.card,
+      '查看 /Users/foo/pstack-blast-radius/SKILL.md',
+      undefined,
+      { pollMs: 5, timeoutMs: 80 }
+    ),
+    true
+  );
+  assert.deepEqual(pathEnv.selectedMentions, []);
+  assert.equal(pathEnv.getJoinedText(), '查看 /Users/foo/pstack-blast-radius/SKILL.md');
+});
+
+test('createComposerSkillWidget normalizes prediction card tooltip and inserts leading slash mention on click', async () => {
+  const { createComposerSkillWidget } = await import('../lib/native-composer-widget.mjs');
+  const dom = createWidgetTestDom('/c/conv-card-slash');
+  let widget = null;
+  try {
+    const lexEnv = createLexicalMockEnv({ trailingSpaceOnMention: true, populateInitialOptions: false });
+    const cardEl = document.querySelector('.surface-composer-card');
+    const origCardQuery = cardEl.querySelector.bind(cardEl);
+    cardEl.querySelector = sel => (sel.includes('data-lexical-editor') ? lexEnv.editor : origCardQuery(sel));
+
+    widget = createComposerSkillWidget({
+      bundleHash: 'v-card-slash',
+      bridgeCall(raw) {
+        const req = JSON.parse(raw);
+        if (req.action === 'predict.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
+            ok: true,
+            hasTranscript: true,
+            readyForAutoPredict: false,
+            transcriptSignature: 'sig-card-slash',
+            stale: false,
+            settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: false },
+            cachedPrediction: {
+              updatedAt: '2026-12-09T07:05:00.000Z',
+              transcriptSignature: 'sig-card-slash',
+              runId: 'run_slash_1',
+              stage: '方案对比',
+              predictions: [{
+                id: 'plugin:agy-pstack/pstack-architect',
+                name: 'pstack-architect',
+                displayTitle: '架构对比',
+                slashCommand: '/pstack-architect',
+                confidence: 'high',
+                reason: '先对比两套方案',
+                prompt: '使用 /pstack-architect 先梳理两套方案'
+              }]
+            }
+          }));
+        } else if (req.action === 'context.status') {
+          queueMicrotask(() => widget.resolveBridge(req.id, {
+            ok: true,
+            hasTranscript: true,
+            transcriptSignature: 'sig-card-slash',
+            readyForAutoEvaluate: false,
+            autoContextAdvice: false,
+            gate: { shouldAutoEvaluate: false, triggers: [], metrics: {} },
+            cachedAdvice: null
+          }));
+        } else if (req.action === 'predict.history.adopt') {
+          queueMicrotask(() => widget.resolveBridge(req.id, { ok: true, adopted: true }));
+        }
+      }
+    });
+
+    await new Promise(r => setTimeout(r, 15));
+    document.querySelector('.agy-sg-trigger').click();
+    await new Promise(r => setTimeout(r, 15));
+
+    const predCard = document.getElementById('agy-skill-guide-popover')?.querySelector('.agy-sg-card');
+    assert.ok(predCard);
+    assert.equal(predCard.title, '/pstack-architect 先梳理两套方案');
+
+    predCard.click();
+    await new Promise(r => setTimeout(r, 80));
+    assert.deepEqual(lexEnv.selectedMentions, ['pstack-architect']);
+    assert.equal(lexEnv.getJoinedText(), '[mention:/pstack-architect] 先梳理两套方案');
+  } finally {
+    dom.restore(widget);
+  }
+});
+
+test('createComposerSkillWidget navigates handoff conversations via SPA router or history without hard reload', async () => {
+  const { createComposerSkillWidget, findAntigravityRouter } = await import('../lib/native-composer-widget.mjs');
+
+  const runHandoffCase = async ({ setupEnv, newId }) => {
+    const dom = createWidgetTestDom('/c/conv-spa-src');
+    let widget = null;
+    const hardAssigns = [];
+    const origPopState = globalThis.PopStateEvent;
+    try {
+      window.location = {
+        assign(url) { hardAssigns.push(url); }
+      };
+      setupEnv?.();
+
+      widget = createComposerSkillWidget({
+        bundleHash: 'v-spa-nav',
+        bridgeCall(raw) {
+          const req = JSON.parse(raw);
+          if (req.action === 'predict.status') {
+            queueMicrotask(() => widget.resolveBridge(req.id, {
+              ok: true,
+              hasTranscript: true,
+              readyForAutoPredict: false,
+              transcriptSignature: 'sig-spa',
+              settings: { effectiveChannel: 'antigravity', effectiveModel: 'flash_lite', autoPredict: false, autoContextAdvice: false },
+              cachedPrediction: null
+            }));
+          } else if (req.action === 'context.status') {
+            queueMicrotask(() => widget.resolveBridge(req.id, {
+              ok: true,
+              hasTranscript: true,
+              transcriptSignature: 'sig-spa',
+              readyForAutoEvaluate: false,
+              autoContextAdvice: false,
+              gate: { shouldAutoEvaluate: false, triggers: [], metrics: {} },
+              cachedAdvice: {
+                conversationId: 'conv-spa-src',
+                transcriptSignature: 'sig-spa',
+                action: 'handoff',
+                timing: 'now',
+                confidence: 0.95,
+                reason: '适合新开交接会话',
+                shouldSurface: true,
+                updatedAt: '2026-12-10T07:00:00.000Z'
+              }
+            }));
+          } else if (req.action === 'context.handoff.create') {
+            queueMicrotask(() => widget.resolveBridge(req.id, {
+              ok: true,
+              sourceConversationId: 'conv-spa-src',
+              conversationId: newId,
+              url: `/c/${newId}`,
+              title: 'SPA Handoff'
+            }));
+          } else if (req.action === 'skills.list') {
+            queueMicrotask(() => widget.resolveBridge(req.id, {
+              ok: true,
+              items: [],
+              scope: { workspaces: [] },
+              stats: { pendingEnabled: 0 }
+            }));
+          }
+        }
+      });
+
+      await new Promise(r => setTimeout(r, 15));
+      document.querySelector('.agy-sg-trigger').click();
+      await new Promise(r => setTimeout(r, 15));
+      document.querySelector('[data-sg-context-handoff="true"]').click();
+      await new Promise(r => setTimeout(r, 20));
+      return { hardAssigns, discoveredRouter: findAntigravityRouter(document) };
+    } finally {
+      globalThis.PopStateEvent = origPopState;
+      dom.restore(widget);
+    }
+  };
+
+  // 1. Fiber router.navigate with /c/$cascadeId route param (no sidebar link present)
+  const navCalls = [];
+  const res1 = await runHandoffCase({
+    newId: 'conv-spa-1',
+    setupEnv() {
+      const card = document.querySelector('.surface-composer-card');
+      card.__reactFiber$test = {
+        return: {
+          memoizedProps: {
+            router: {
+              routesByPath: { '/c/$cascadeId': {} },
+              navigate(opts) { navCalls.push(opts); return Promise.resolve(); },
+              history: { push() { throw new Error('should not use history.push'); } }
+            }
+          }
+        }
+      };
+    }
+  });
+  assert.ok(res1.discoveredRouter);
+  assert.deepEqual(navCalls, [{ to: '/c/$cascadeId', params: { cascadeId: 'conv-spa-1' } }]);
+  assert.deepEqual(res1.hardAssigns, []);
+
+  // 2. Rejected router.navigate falls back cleanly to router.history.push without hard reload
+  const historyPushCalls = [];
+  const res2 = await runHandoffCase({
+    newId: 'conv-spa-2',
+    setupEnv() {
+      const card = document.querySelector('.surface-composer-card');
+      card.__reactFiber$test = {
+        return: {
+          dependencies: {
+            firstContext: {
+              memoizedValue: {
+                routesByPath: { '/c/$cascadeId': {} },
+                navigate() { return Promise.reject(new Error('route error')); },
+                history: { push(url) { historyPushCalls.push(url); } }
+              }
+            }
+          }
+        }
+      };
+    }
+  });
+  assert.deepEqual(historyPushCalls, ['/c/conv-spa-2']);
+  assert.deepEqual(res2.hardAssigns, []);
+
+  // 3. No fiber router -> falls back to window.history.pushState + popstate without hard reload
+  const pushStates = [];
+  const dispatched = [];
+  const res3 = await runHandoffCase({
+    newId: 'conv-spa-3',
+    setupEnv() {
+      globalThis.PopStateEvent = class MockPopState {
+        constructor(type) { this.type = type; }
+      };
+      window.history = {
+        pushState(state, title, url) { pushStates.push({ state, title, url }); }
+      };
+      window.dispatchEvent = ev => { dispatched.push(ev.type); };
+    }
+  });
+  assert.equal(res3.discoveredRouter, null);
+  assert.deepEqual(pushStates, [{ state: null, title: '', url: '/c/conv-spa-3' }]);
+  assert.deepEqual(dispatched, ['popstate']);
+  assert.deepEqual(res3.hardAssigns, []);
 });

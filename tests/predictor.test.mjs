@@ -14,6 +14,7 @@ import {
   createPredictionCacheStore,
   createPredictorSettingsStore,
   createSkillPredictor,
+  normalizeLeadingSlashPrompt,
   parseGeneratedGuidesResponse,
   parsePredictionResponse,
   readConversationDigest,
@@ -1842,4 +1843,177 @@ test('stripMarkdownLinksForPrompt and compactPromptPaths clean file:// links and
   assert.match(prompt, /"recentReadFiles":\["lib\/context-advisor\.mjs"\]/);
   assert.match(prompt, /已更新 predictor\.mjs。/);
   assert.match(prompt, /global:better-writing\|文案优化\|both\|light\|优化提示文案/);
+});
+
+test('normalizeLeadingSlashPrompt hoists inline commands, strips lead-ins, and protects file paths', () => {
+  // Already leading (exact, uppercase, punctuation, newline)
+  assert.equal(normalizeLeadingSlashPrompt('/pstack-architect 先梳理', '/pstack-architect'), '/pstack-architect 先梳理');
+  assert.equal(normalizeLeadingSlashPrompt('/PSTACK-ARCHITECT 先梳理', '/pstack-architect'), '/pstack-architect 先梳理');
+  assert.equal(normalizeLeadingSlashPrompt('/pstack-architect：先梳理', '/pstack-architect'), '/pstack-architect 先梳理');
+  assert.equal(normalizeLeadingSlashPrompt('/compact\n保留要点', '/compact'), '/compact\n保留要点');
+
+  // Inline Chinese & English lead-ins
+  assert.equal(normalizeLeadingSlashPrompt('使用 /pstack-architect 先梳理', '/pstack-architect'), '/pstack-architect 先梳理');
+  assert.equal(normalizeLeadingSlashPrompt('请使用 `/pstack-architect` 先梳理', '/pstack-architect'), '/pstack-architect 先梳理');
+  assert.equal(normalizeLeadingSlashPrompt('帮我用 /pstack-architect 对比两套方案', '/pstack-architect'), '/pstack-architect 对比两套方案');
+  assert.equal(
+    normalizeLeadingSlashPrompt('在重构前，使用 /pstack-architect 对比两套方案', '/pstack-architect'),
+    '/pstack-architect 在重构前，对比两套方案'
+  );
+  assert.equal(
+    normalizeLeadingSlashPrompt('针对 auth.mjs 用 /pstack-architect 评估', '/pstack-architect'),
+    '/pstack-architect 针对 auth.mjs 评估'
+  );
+  assert.equal(
+    normalizeLeadingSlashPrompt('Use /pstack-architect to compare two architectures', '/pstack-architect'),
+    '/pstack-architect compare two architectures'
+  );
+  assert.equal(normalizeLeadingSlashPrompt('请使用 /pstack-architect', '/pstack-architect'), '/pstack-architect');
+
+  // Missing slash command
+  assert.equal(normalizeLeadingSlashPrompt('先梳理两个架构方案', '/pstack-architect'), '/pstack-architect 先梳理两个架构方案');
+
+  // File path protection (must not treat /Users/foo/pstack-architect/SKILL.md as the slash command)
+  assert.equal(
+    normalizeLeadingSlashPrompt('查看 /Users/foo/pstack-architect/SKILL.md', '/pstack-architect'),
+    '/pstack-architect 查看 /Users/foo/pstack-architect/SKILL.md'
+  );
+
+  // Duplicate command dedupe
+  assert.equal(
+    normalizeLeadingSlashPrompt('使用 /pstack-architect：/pstack-architect 先梳理', '/pstack-architect'),
+    '/pstack-architect 先梳理'
+  );
+
+  // Passthrough when slashCommand is empty
+  assert.equal(normalizeLeadingSlashPrompt('使用自然语言处理当前任务', ''), '使用自然语言处理当前任务');
+
+  // Compound-word non-mangling (must not strip trailing 用 from 复用)
+  assert.equal(normalizeLeadingSlashPrompt('复用 /pstack-architect', '/pstack-architect'), '/pstack-architect 复用');
+});
+
+test('parsePredictionResponse, buildPredictionPrompt, and cached predictions enforce leading slash commands', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-predict-leading-slash-'));
+  try {
+    const convId = 'conv-leading-slash';
+    const logsDir = join(root, 'brain', convId, '.system_generated', 'logs');
+    mkdirSync(logsDir, { recursive: true });
+    writeFileSync(
+      join(logsDir, 'transcript.jsonl'),
+      `${JSON.stringify({
+        step_index: 0,
+        type: 'USER_INPUT',
+        status: 'DONE',
+        content: '<USER_REQUEST>想先梳理两套重构架构方案</USER_REQUEST>'
+      })}\n${JSON.stringify({
+        step_index: 1,
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        content: '我们可以先分析当前模块边界。'
+      })}\n`,
+      'utf8'
+    );
+
+    const items = [
+      {
+        id: 'plugin:agy-pstack/pstack-architect',
+        name: 'pstack-architect',
+        displayTitle: '架构对比',
+        slashCommand: '/pstack-architect',
+        source: 'plugin',
+        pluginName: 'agy-pstack',
+        triggerMode: 'manual',
+        copilotRole: 'action',
+        enabled: true,
+        filePath: '/plugins/agy-pstack/skills/pstack-architect/SKILL.md',
+        displaySummary: '对比两套架构方案'
+      },
+      {
+        id: 'global:auto-helper',
+        name: 'auto-helper',
+        displayTitle: '自动助手',
+        slashCommand: '',
+        source: 'global',
+        triggerMode: 'both',
+        copilotRole: 'action',
+        enabled: true,
+        filePath: '/global/auto-helper/SKILL.md',
+        displaySummary: '无斜杠命令技能'
+      }
+    ];
+
+    const digest = readConversationDigest(convId, { appDataDir: root });
+    const llmPrompt = buildPredictionPrompt(digest, items);
+    assert.match(llmPrompt, /必须严格以 `\/命令 ` 开头/);
+
+    const parsed = parsePredictionResponse(JSON.stringify({
+      stage: '架构方案设计阶段',
+      predictions: [
+        {
+          id: 'plugin:agy-pstack/pstack-architect',
+          confidence: 'high',
+          reason: '适合先出两套对比方案',
+          prompt: '使用 `/pstack-architect` 先梳理两套对比方案'
+        },
+        {
+          id: 'global:auto-helper',
+          confidence: 'medium',
+          reason: '无斜杠命令保持原样',
+          prompt: '帮我用 auto-helper 补充上下文'
+        }
+      ]
+    }), items);
+    assert.equal(parsed.predictions[0].prompt, '/pstack-architect 先梳理两套对比方案');
+    assert.equal(parsed.predictions[1].prompt, '帮我用 auto-helper 补充上下文');
+
+    const missingSlashParsed = parsePredictionResponse(JSON.stringify({
+      stage: '架构方案设计阶段',
+      predictions: [
+        {
+          id: 'plugin:agy-pstack/pstack-architect',
+          confidence: 'high',
+          reason: '补全前置斜杠',
+          prompt: '先梳理两套对比方案'
+        }
+      ]
+    }), items);
+    assert.equal(missingSlashParsed.predictions[0].prompt, '/pstack-architect 先梳理两套对比方案');
+
+    // Legacy cached predictions with non-leading prompt are normalized on load
+    const cacheStore = createPredictionCacheStore(root);
+    cacheStore.set(convId, {
+      conversationId: convId,
+      transcriptSignature: digest.signature,
+      channel: 'gemini',
+      model: 'gemini-2.5-flash-lite',
+      stage: '旧缓存阶段',
+      predictions: [
+        {
+          id: 'plugin:agy-pstack/pstack-architect',
+          name: 'pstack-architect',
+          slashCommand: '/pstack-architect',
+          triggerMode: 'manual',
+          copilotRole: 'action',
+          confidence: 'high',
+          reason: '缓存里的旧话术',
+          prompt: '使用 /pstack-architect 先梳理两套对比方案'
+        }
+      ],
+      updatedAt: '2026-12-09T07:00:00.000Z'
+    });
+
+    const predictor = createSkillPredictor({
+      dataDir: root,
+      appDataDir: root,
+      env: { GEMINI_API_KEY: 'AIza-mock' }
+    });
+    const status = await predictor.getStatus({ conversationId: convId, mergedItems: items });
+    assert.equal(status.cachedPrediction.predictions[0].prompt, '/pstack-architect 先梳理两套对比方案');
+
+    const cachedRes = await predictor.predict({ conversationId: convId, mergedItems: items, force: false });
+    assert.equal(cachedRes.fromCache, true);
+    assert.equal(cachedRes.predictions[0].prompt, '/pstack-architect 先梳理两套对比方案');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
