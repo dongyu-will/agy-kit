@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { readFileSync } from 'node:fs';
 import { createGuideStore } from '../lib/guide-store.mjs';
-import { createSkillPredictor } from '../lib/predictor.mjs';
 import { normalizeWorkspaceDirs, scanSkills } from '../lib/scanner.mjs';
 
 function parseArgs(argv) {
@@ -11,7 +10,6 @@ function parseArgs(argv) {
     includeDisabled: false,
     includeBackground: false,
     limit: 6,
-    maxBatches: 20,
     workspaceDirs: [],
     file: ''
   };
@@ -24,10 +22,6 @@ function parseArgs(argv) {
     } else if (a === '--limit' && args[i + 1]) {
       const n = Number(args[i + 1]);
       if (Number.isFinite(n) && n > 0) flags.limit = Math.floor(n);
-      i += 1;
-    } else if (a === '--max-batches' && args[i + 1]) {
-      const n = Number(args[i + 1]);
-      if (Number.isFinite(n) && n > 0) flags.maxBatches = Math.floor(n);
       i += 1;
     } else if (a === '--workspace' && args[i + 1]) {
       flags.workspaceDirs.push(args[i + 1]);
@@ -134,45 +128,7 @@ if (cmd === 'status') {
     guideFilePath: store.filePath,
     ...res
   }, null, 2)}\n`);
-} else if (cmd === 'translate') {
-  const predictor = createSkillPredictor();
-  let { skills, merged } = scanAndMerge();
-  let totalGenerated = 0;
-  let batches = 0;
-  let lastResult = { generatedCount: 0, remainingPending: 0, channel: '', model: '' };
-
-  for (let i = 0; i < flags.maxBatches; i += 1) {
-    if (i > 0) merged = store.mergeWithSkills(skills);
-    const pendingSkills = filterPending(merged.items, false);
-    if (pendingSkills.length === 0) {
-      lastResult = { ...lastResult, remainingPending: 0 };
-      break;
-    }
-    batches += 1;
-    const res = await predictor.generateGuides({
-      pendingSkills,
-      guideStore: store,
-      limit: flags.limit
-    });
-    totalGenerated += res.generatedCount;
-    lastResult = res;
-    process.stderr.write(`[batch ${batches}] +${res.generatedCount}, remaining ${res.remainingPending}\n`);
-    if (res.remainingPending === 0 || res.generatedCount === 0) {
-      break;
-    }
-  }
-
-  const finalMerged = store.mergeWithSkills(skills);
-  process.stdout.write(`${JSON.stringify({
-    ok: true,
-    guideFilePath: store.filePath,
-    batches,
-    totalGenerated,
-    channel: lastResult.channel,
-    model: lastResult.model,
-    stats: finalMerged.stats
-  }, null, 2)}\n`);
 } else {
-  console.error(`Unknown command: ${cmd}. Use: status | list-pending | apply | translate`);
+  console.error(`Unknown command: ${cmd}. Use: status | list-pending | apply`);
   process.exit(1);
 }

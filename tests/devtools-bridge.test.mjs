@@ -126,18 +126,30 @@ test('createDevToolsBridge handles target discovery, device emulation, and clean
   });
 
   try {
-    const listed = await bridge.listTargets();
-    assert.equal(listed.ok, true);
-    assert.equal(listed.targets.length, 2);
-    assert.equal(listed.targets[0].id, 'web-1'); // browser sorted ahead of hub
-    assert.equal(listed.targets[0].category, 'browser');
-    assert.equal(listed.targets[1].category, 'hub');
+    const initialStatus = await bridge.handleBridgeAction('emulation.status', {
+      url: 'http://localhost:5173/dashboard'
+    });
+    assert.equal(initialStatus.ok, true);
+    assert.equal(initialStatus.attached, false);
+    assert.equal(initialStatus.target.id, 'web-1');
 
-    const attached = await bridge.attach();
-    assert.equal(attached.ok, true);
-    assert.equal(attached.target.id, 'web-1');
-    assert.equal(attached.status.attached, true);
-    assert.deepEqual(attached.status.nativeViewport, { width: 720, height: 800 });
+    // Device / Resolution Emulation
+    const presets = DEVICE_PRESETS;
+    assert.ok(presets.some(p => p.group === 'mobile'));
+    assert.ok(presets.some(p => p.group === 'tablet'));
+    assert.ok(presets.some(p => p.group === 'desktop'));
+
+    const emMobile = await bridge.handleBridgeAction('emulation.apply', {
+      url: 'http://localhost:5173/dashboard',
+      presetId: 'iphone-15-pro',
+      colorScheme: 'dark'
+    });
+    assert.equal(emMobile.ok, true);
+    assert.equal(emMobile.emulation.width, 393);
+    assert.equal(emMobile.emulation.height, 852);
+    assert.equal(emMobile.emulation.deviceScaleFactor, 3);
+    assert.equal(emMobile.emulation.mobile, true);
+    assert.equal(emMobile.emulation.touch, true);
 
     assert.ok(mockCdp.sent.some(c => c.method === 'Page.enable'));
     assert.equal(mockCdp.sent.some(c => c.method === 'Network.enable'), false);
@@ -147,23 +159,11 @@ test('createDevToolsBridge handles target discovery, device emulation, and clean
     mockCdp.emitEvent('Page.frameNavigated', {
       frame: { url: 'http://localhost:5173/settings', name: 'Settings' }
     });
-    assert.equal(bridge.getStatus().target.url, 'http://localhost:5173/settings');
-    assert.equal(bridge.getStatus().target.title, 'Settings');
-
-    // Device / Resolution Emulation
-    const presets = DEVICE_PRESETS;
-    assert.ok(presets.some(p => p.group === 'mobile'));
-    assert.ok(presets.some(p => p.group === 'tablet'));
-    assert.ok(presets.some(p => p.group === 'desktop'));
-
-    const emMobile = await bridge.applyEmulation({ presetId: 'iphone-15-pro', colorScheme: 'dark' });
-    assert.equal(emMobile.ok, true);
-    assert.equal(emMobile.emulation.width, 393);
-    assert.equal(emMobile.emulation.height, 852);
-    assert.equal(emMobile.emulation.deviceScaleFactor, 3);
-    assert.equal(emMobile.emulation.mobile, true);
-    assert.equal(emMobile.emulation.touch, true);
-    assert.equal(bridge.getStatus().emulation?.presetId, 'iphone-15-pro');
+    const navStatus = await bridge.handleBridgeAction('emulation.status');
+    assert.equal(navStatus.target.url, 'http://localhost:5173/settings');
+    assert.equal(navStatus.target.title, 'Settings');
+    assert.equal(navStatus.emulation?.presetId, 'iphone-15-pro');
+    assert.deepEqual(navStatus.nativeViewport, { width: 720, height: 800 });
 
     const metricsCalls = mockCdp.sent.filter(c => c.method === 'Emulation.setDeviceMetricsOverride');
     assert.equal(metricsCalls.length, 1);
@@ -175,15 +175,20 @@ test('createDevToolsBridge handles target discovery, device emulation, and clean
     assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.setEmulatedMedia' && c.params.features?.[0]?.value === 'dark'));
 
     // Auto-scale down for 1440px wide desktop inside 720px native viewport -> 0.5
-    const emDesktop = await bridge.applyEmulation({ presetId: 'desktop-1440' });
+    const emDesktop = await bridge.handleBridgeAction('emulation.apply', {
+      url: 'http://localhost:5173/dashboard',
+      presetId: 'desktop-1440'
+    });
     assert.equal(emDesktop.emulation.appliedScale, 0.5);
     const desktopMetrics = mockCdp.sent.filter(c => c.method === 'Emulation.setDeviceMetricsOverride').at(-1);
     assert.equal(desktopMetrics.params.screenOrientation.type, 'landscapePrimary');
     assert.equal(desktopMetrics.params.screenOrientation.angle, 90);
 
-    const clearedEm = await bridge.clearEmulation();
+    const clearedEm = await bridge.handleBridgeAction('emulation.clear', {
+      url: 'http://localhost:5173/dashboard'
+    });
     assert.equal(clearedEm.ok, true);
-    assert.equal(bridge.getStatus().emulation, null);
+    assert.equal((await bridge.handleBridgeAction('emulation.status')).emulation, null);
     assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.clearDeviceMetricsOverride'));
 
     // handleBridgeAction URL-based routing for built-in browser toolbar
@@ -227,7 +232,7 @@ test('createDevToolsBridge handles target discovery, device emulation, and clean
     // Keep emulation active before dispose to verify dispose clears emulation and closes CDP cleanly
     await bridge.dispose();
     assert.equal(mockCdp.closed, true);
-    assert.equal(bridge.getStatus().attached, false);
+    assert.equal((await bridge.handleBridgeAction('emulation.status')).attached, false);
     assert.equal(mockCdp.sent.filter(c => c.method === 'Emulation.clearDeviceMetricsOverride').length >= 2, true);
   } finally {
     await bridge.dispose();

@@ -19,7 +19,6 @@ Zero-dependency Antigravity plugin (`node >= 22.0.0`, `node:*` built-ins only) u
 - **Shared Tokens**: Generate theme CSS custom properties and scrollbars through `buildAgyThemeTokensCss()` and `buildAgyScrollbarCss()` in `lib/ui-tokens.mjs` so injected widgets adapt to host light/dark variables.
 - **Stacking & Isolation**: Apply `isolation: isolate` on injected overlays/pages (such as `[data-agy-control-page="true"]`) and mark occlusion surfaces (`data-browser-occluder="true"`).
 - **Sidebar Anchor Order**: Mount the Agy Kit navigation entry in `sidebar-navigation-items` right after the first available anchor in priority order: `a[href="/plugins"]` -> `a[href="/customizations"]` -> `a[href="/automations"]`.
-- **Web UI Speed Card Classes**: Scope auxiliary Web UI speed-card selectors under `.sp-*` (`lib/web-ui.mjs`).
 
 ## macOS Process Detection & LaunchAgent Restart
 

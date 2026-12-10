@@ -707,8 +707,9 @@ test('buildGuideGenerationPrompt, parseGeneratedGuidesResponse, and predictor.ge
     });
     assert.equal(genRes.generatedCount, 2);
     assert.equal(genRes.remainingPending, 0);
-    assert.equal(store.get('global:ego-browser')?.title, '浏览器实测验收');
-    assert.equal(store.get('plugin:agy-pstack/pstack-unslop')?.hash, 'hash_unslop_2');
+    const mergedGuides = store.mergeWithSkills(pendingSkills).items;
+    assert.equal(mergedGuides.find(i => i.id === 'global:ego-browser')?.guide?.title, '浏览器实测验收');
+    assert.equal(mergedGuides.find(i => i.id === 'plugin:agy-pstack/pstack-unslop')?.guide?.hash, 'hash_unslop_2');
 
     const store2 = createGuideStore(join(root, 'data2'));
     let splitCall = 0;
@@ -728,7 +729,7 @@ test('buildGuideGenerationPrompt, parseGeneratedGuidesResponse, and predictor.ge
     const splitRes = await splitPredictor.generateGuides({ pendingSkills, guideStore: store2, limit: 6 });
     assert.equal(splitCall, 3);
     assert.equal(splitRes.generatedCount, 2);
-    assert.equal(store2.get('global:ego-browser')?.title, '恢复成功');
+    assert.equal(store2.mergeWithSkills(pendingSkills).items.find(i => i.id === 'global:ego-browser')?.guide?.title, '恢复成功');
 
     // Single-item failure does not retry a second time
     let singleFailCalls = 0;

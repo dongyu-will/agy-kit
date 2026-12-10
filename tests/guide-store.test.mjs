@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createGuideStore, defaultDataDir, migrateLegacySkillData, resolveCopilotRole, resolveTaskWeight } from '../lib/guide-store.mjs';
+import { createGuideStore, resolveCopilotRole, resolveTaskWeight } from '../lib/guide-store.mjs';
 
-test('guide store persists, merges fresh/stale/missing states, removes entries, and reloads external edits', async () => {
+test('guide store persists, merges fresh/stale/missing states, and reloads external edits', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'agy-skill-guide-store-'));
   try {
     const store = createGuideStore(dir);
@@ -89,10 +89,11 @@ test('guide store persists, merges fresh/stale/missing states, removes entries, 
 
     // Simulate external CLI write after a brief tick so mtimeMs advances
     await new Promise(r => setTimeout(r, 20));
+    const persisted = JSON.parse(readFileSync(store.filePath, 'utf8'));
     writeFileSync(store.filePath, JSON.stringify({
       version: 1,
       guides: {
-        ...store.getAll(),
+        ...persisted.guides,
         'global:beta': {
           hash: 'hash_beta_v2',
           title: 'Beta 新版',
@@ -106,37 +107,11 @@ test('guide store persists, merges fresh/stale/missing states, removes entries, 
     assert.equal(reloaded.stats.pendingEnabled, 0);
     assert.equal(reloaded.items.find(i => i.id === 'global:beta')?.displayTitle, 'Beta 新版');
 
-    const removed = store.remove('global:alpha');
-    assert.equal(removed.removed, true);
-    assert.equal(store.get('global:alpha'), null);
+    // Fresh store instance reads persisted guides from disk
+    const freshStore = createGuideStore(dir);
+    assert.equal(freshStore.mergeWithSkills(skills).items.find(i => i.id === 'global:beta')?.guideStatus, 'fresh');
   } finally {
     rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('migrateLegacySkillData copies agy-skill-guide files into agy-kit/skill-copilot without overwriting or deleting source', () => {
-  const appDataDir = mkdtempSync(join(tmpdir(), 'agy-kit-migrate-'));
-  try {
-    const legacyDir = join(appDataDir, 'plugin_data', 'agy-skill-guide');
-    const targetDir = join(appDataDir, 'plugin_data', 'agy-kit', 'skill-copilot');
-    mkdirSync(legacyDir, { recursive: true });
-    mkdirSync(targetDir, { recursive: true });
-
-    writeFileSync(join(legacyDir, 'guides.json'), '{"version":1,"guides":{"k":{"title":"旧"}}}', 'utf8');
-    writeFileSync(join(legacyDir, 'settings.json'), '{"provider":"antigravity"}', 'utf8');
-    writeFileSync(join(targetDir, 'settings.json'), '{"provider":"openai"}', 'utf8');
-
-    const resolved = defaultDataDir({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir } });
-    assert.equal(resolved, targetDir);
-
-    assert.equal(readFileSync(join(targetDir, 'guides.json'), 'utf8'), '{"version":1,"guides":{"k":{"title":"旧"}}}');
-    assert.equal(readFileSync(join(targetDir, 'settings.json'), 'utf8'), '{"provider":"openai"}');
-    assert.equal(readFileSync(join(legacyDir, 'guides.json'), 'utf8'), '{"version":1,"guides":{"k":{"title":"旧"}}}');
-
-    const secondRun = migrateLegacySkillData({ env: { ANTIGRAVITY_APP_DATA_DIR: appDataDir }, targetDir });
-    assert.deepEqual(secondRun, []);
-  } finally {
-    rmSync(appDataDir, { recursive: true, force: true });
   }
 });
 

@@ -108,7 +108,6 @@ All state and analytics stay local on your machine (external requests occur only
   - `run-history.json` — prediction, evaluation, handoff, and guide generation logs
   - `settings.json` — model channel & automation preferences
   - `usage-stats.json` — skill usage counters
-- **Legacy migration**: Existing files under `~/.gemini/antigravity/plugin_data/agy-skill-guide/` are automatically copied on first use without modifying or deleting the source files.
 
 ---
 

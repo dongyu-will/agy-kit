@@ -113,7 +113,6 @@ npm run uninstall-plugin
   - `run-history.json`：预测 / 评估 / 交接 / 卡片生成的运行与消耗记录
   - `settings.json`：模型通道与自动化偏好配置
   - `usage-stats.json`：Skill 使用频次统计
-- **旧版数据平滑迁移**：首次运行会自动从 `~/.gemini/antigravity/plugin_data/agy-skill-guide/` 无损复制历史文件（不删除原文件）。
 
 ---
 

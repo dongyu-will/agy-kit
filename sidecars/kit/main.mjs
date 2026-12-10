@@ -116,14 +116,7 @@ const closeWebUi = await startSidecarWebUi({
   onReinject: async () => {
     await cdpHost.reinjectAll();
   },
-  onRelaunch: async () => debugLauncher.relaunchWithDebugPort(),
-  onSpeedStats: params =>
-    speedStatsBridge.getStats({
-      ...params,
-      fallbackLatest: true
-    }),
-  onUpdateCheck: () => updater.check(),
-  onUpdateApply: () => updater.apply()
+  onRelaunch: async () => debugLauncher.relaunchWithDebugPort()
 }).catch(err => {
   console.error('[agy-kit] failed to start web UI:', err);
   return async () => {};

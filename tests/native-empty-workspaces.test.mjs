@@ -225,11 +225,7 @@ test('collectProjectConversationStats aggregates active and archived top-level c
 
   assert.equal(stats.get('p-active')?.activeCount, 1);
   assert.equal(stats.get('p-empty')?.activeCount, 0);
-  assert.equal(stats.get('p-empty')?.archivedCount, 2);
-  assert.deepEqual(
-    stats.get('p-empty')?.archivedConversations.map(c => c.cascadeId),
-    ['c2', 'c3']
-  );
+  assert.equal(stats.get('p-empty')?.lastActivityMs, 3000000);
 });
 
 test('computeHiddenEmptyWorkspaces filters, respects mode/pin/env, and sorts correctly', () => {
@@ -244,8 +240,8 @@ test('computeHiddenEmptyWorkspaces filters, respects mode/pin/env, and sorts cor
   ];
 
   const statsByProject = new Map([
-    ['p-empty-1', { activeCount: 0, archivedCount: 3, lastActivityMs: 2000, archivedConversations: [] }],
-    ['p-empty-2', { activeCount: 0, archivedCount: 1, lastActivityMs: 5000, archivedConversations: [] }]
+    ['p-empty-1', { activeCount: 0, lastActivityMs: 2000 }],
+    ['p-empty-2', { activeCount: 0, lastActivityMs: 5000 }]
   ]);
 
   const res = computeHiddenEmptyWorkspaces({
@@ -259,7 +255,7 @@ test('computeHiddenEmptyWorkspaces filters, respects mode/pin/env, and sorts cor
   assert.equal(res.visible, true);
   assert.deepEqual(res.items.map(i => i.id), ['p-empty-2', 'p-empty-1']);
   assert.equal(res.items[0].isCloud, true);
-  assert.equal(res.items[1].archivedCount, 3);
+  assert.equal(res.items[1].lastActivityMs, 2000);
 
   const customRes = computeHiddenEmptyWorkspaces({
     projects,

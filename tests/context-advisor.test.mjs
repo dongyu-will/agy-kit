@@ -335,7 +335,7 @@ test('buildHandoffDraftPrompt & parseHandoffDraftResponse support JSON and plain
   assert.match(parsedText.prompt, /继续完善上下文评估器的前端提示卡片/);
 });
 
-test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup, draftHandoff, and createHandoff', async () => {
+test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup, and createHandoff', async () => {
   const root = mkdtempSync(join(tmpdir(), 'agy-ctx-advisor-'));
   try {
     const convId = 'conv-ctx-1';
@@ -467,25 +467,7 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     const cacheStore = createContextAdviceCacheStore(join(root, 'data'));
     assert.equal(cacheStore.get(convId)?.action, 'handoff');
 
-    // 4. draftHandoff still works and returns parsed draft
-    const draft = await advisor.draftHandoff({
-      conversationId: convId,
-      workspaces: [{ name: 'agy-kit', path: '/tmp/ws' }]
-    });
-    assert.equal(invokeCalls, 2);
-    assert.equal(invokeCallsMeta[0].task, 'context_eval');
-    assert.equal(invokeCallsMeta[1].task, 'handoff');
-    assert.equal(invokeCallsMeta[1].timeoutMs, 60000);
-    assert.deepEqual(draft, {
-      sourceConversationId: convId,
-      transcriptSignature: draft.transcriptSignature,
-      title: '继续完成前端交接 UI',
-      prompt: '**当前目标**\n补齐前端预览并跑全量测试。',
-      channel: 'antigravity',
-      model: 'flash'
-    });
-
-    // 5. createHandoff deduplicates concurrent calls, preserves projectId/environmentId, and inherits Pro tier
+    // 4. createHandoff deduplicates concurrent calls, preserves projectId/environmentId, and inherits Pro tier
     holdHandoff = true;
     const h1 = advisor.createHandoff({
       conversationId: convId,
@@ -498,7 +480,7 @@ test('createContextAdvisor handles auto gate skipping, caching, in-flight dedup,
     for (let i = 0; i < 10 && !resolveHandoffPending; i += 1) {
       await new Promise(r => setTimeout(r, 5));
     }
-    assert.equal(invokeCalls, 3);
+    assert.equal(invokeCalls, 2);
     assert.ok(resolveHandoffPending);
     resolveHandoffPending();
     holdHandoff = false;
