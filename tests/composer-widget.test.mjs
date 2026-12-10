@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -307,8 +307,10 @@ test('startCdpHost validates native-composer-widget.mjs on reinject and preserve
   const libDir = join(dir, 'lib');
   mkdirSync(libDir, { recursive: true });
   const srcLibDir = new URL('../lib/', import.meta.url).pathname;
-  for (const f of ['ui-tokens.mjs', 'native-sidebar-rail.mjs', 'native-empty-workspaces.mjs', 'native-topbar-tabs.mjs', 'native-browser-toolbar.mjs', 'native-terminal-page.mjs', 'native-control-page.mjs', 'client-runtime.js']) {
-    copyFileSync(join(srcLibDir, f), join(libDir, f));
+  for (const f of readdirSync(srcLibDir)) {
+    if (f !== 'native-composer-widget.mjs' && (f === 'ui-tokens.mjs' || f === 'client-runtime.js' || /^native-[a-z0-9-]+\.mjs$/.test(f))) {
+      copyFileSync(join(srcLibDir, f), join(libDir, f));
+    }
   }
   const widgetPath = join(libDir, 'native-composer-widget.mjs');
   const makeWidget = marker => `export function createComposerSkillWidget({ version, bundleHash }) {
@@ -1805,7 +1807,9 @@ test('createComposerSkillWidget normalizes prediction card tooltip and inserts l
     assert.equal(predCard.title, '/pstack-architect 先梳理两套方案');
 
     predCard.click();
-    await new Promise(r => setTimeout(r, 80));
+    for (let i = 0; i < 20 && !lexEnv.getJoinedText().includes('先梳理两套方案'); i += 1) {
+      await new Promise(r => setTimeout(r, 15));
+    }
     assert.deepEqual(lexEnv.selectedMentions, ['pstack-architect']);
     assert.equal(lexEnv.getJoinedText(), '[mention:/pstack-architect] 先梳理两套方案');
   } finally {
