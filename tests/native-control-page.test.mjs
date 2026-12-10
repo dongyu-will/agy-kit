@@ -293,15 +293,18 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
       keepEmptyWorkspaces: true,
       topBarUnifiedTabs: true,
       browserToolbar: true,
-      skillCopilot: true
+      skillCopilot: true,
+      terminalConversations: true
     };
     const bridgeCalls = [];
     const optionUpdates = [];
+    let terminalPageOpened = 0;
 
     widget = createControlPageWidget({
       version: '0.1.0',
       bundleHash: 'abc12345',
       onOptionsUpdated: next => optionUpdates.push(next),
+      onOpenTerminalPage: () => { terminalPageOpened += 1; },
       callBridge: async (action, params) => {
         bridgeCalls.push({ action, params });
         if (action === 'kit.state') {
@@ -319,7 +322,8 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
                 keepEmptyWorkspaces: 'active',
                 topBarUnifiedTabs: 'conversation',
                 browserToolbar: 'mounted',
-                skillCopilot: 'mounted'
+                skillCopilot: 'mounted',
+                terminalConversations: 'mounted'
               }
             },
             launch: { canRelaunch: true },
@@ -334,6 +338,12 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
             health: { connected: true, connectionState: 'connected', windowCount: 1 },
             launch: { canRelaunch: true }
           };
+        }
+        if (action === 'terminal.config.get') {
+          return { ok: true, config: { defaultPreset: 'pi', customCommand: '', fontSize: 13 } };
+        }
+        if (action === 'terminal.config.set') {
+          return { ok: true, config: { defaultPreset: params.defaultPreset || 'pi', customCommand: params.customCommand || '', fontSize: params.fontSize || 13 } };
         }
         if (action === 'speed.stats') {
           return {
@@ -421,6 +431,20 @@ test('createControlPageWidget mounts nav after plugins, opens standalone page, t
     assert.equal(page.querySelector('[data-testid="agy-kit-page-context-card"]'), null);
     assert.equal(page.querySelector('#agy-cp-opt-contextMeter'), null);
     assert.ok(page.querySelector('#agy-cp-opt-keepEmptyWorkspaces'));
+    assert.ok(page.querySelector('#agy-cp-opt-terminalConversations'));
+    assert.ok(page.querySelector('[data-testid="agy-cp-term-preset"]'));
+    const customInput = page.querySelector('[data-testid="agy-cp-term-custom"]');
+    customInput.dispatchInput('pi --resume');
+    const presetSelect = page.querySelector('[data-testid="agy-cp-term-preset"]');
+    presetSelect.dispatchChange('custom');
+    await new Promise(r => setTimeout(r, 15));
+    assert.ok(bridgeCalls.some(c =>
+      c.action === 'terminal.config.set' &&
+      c.params.defaultPreset === 'custom' &&
+      c.params.customCommand === 'pi --resume'
+    ));
+    page.querySelector('[data-testid="agy-cp-open-terminal"]').click();
+    assert.equal(terminalPageOpened, 1);
     assert.equal(page.querySelector('#agy-cp-opt-speedStats'), null);
 
     // Toggle a feature switch calls kit.settings.set and notifies parent

@@ -1006,3 +1006,55 @@ test('false-lock hardening ignores pre-existing triggers, orphaned aria-controls
 
   rail.dispose();
 });
+
+test('MutationObserver ignores terminal and control page mutations to prevent scroll jank', async () => {
+  const prevMutationObserver = globalThis.MutationObserver;
+  const observers = [];
+  globalThis.MutationObserver = class {
+    constructor(cb) {
+      this.cb = cb;
+      observers.push(this);
+    }
+    observe() {}
+    disconnect() {}
+  };
+
+  try {
+    const { doc } = createSidebarMockDoc();
+    const termPage = doc.createElement('div');
+    termPage.setAttribute('data-agy-terminal-page', 'true');
+    const termRow = doc.createElement('div');
+    termPage.appendChild(termRow);
+    doc.body.appendChild(termPage);
+
+    let syncCalls = 0;
+    const rail = createSidebarHoverRail(doc, {
+      openDelayMs: 10,
+      closeDelayMs: 15,
+      enabled: () => {
+        syncCalls += 1;
+        return true;
+      }
+    });
+    syncCalls = 0;
+
+    // Mutations inside [data-agy-terminal-page] must not schedule sync
+    const bodyObserver = observers[0];
+    assert.ok(bodyObserver);
+    bodyObserver.cb([{ target: termRow, type: 'childList' }]);
+    await wait(30);
+    assert.equal(syncCalls, 0);
+
+    // Mutations outside ignored regions still schedule sync
+    const outsideNode = doc.createElement('div');
+    doc.body.appendChild(outsideNode);
+    bodyObserver.cb([{ target: outsideNode, type: 'childList' }]);
+    await wait(30);
+    assert.ok(syncCalls >= 1);
+
+    rail.dispose();
+  } finally {
+    if (prevMutationObserver === undefined) delete globalThis.MutationObserver;
+    else globalThis.MutationObserver = prevMutationObserver;
+  }
+});

@@ -165,7 +165,9 @@ test('classifyChangedFile distinguishes client bundle, backend, and ignored file
   assert.equal(classifyChangedFile('native-topbar-tabs.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('native-browser-toolbar.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('native-composer-widget.mjs', 'lib'), 'client');
+  assert.equal(classifyChangedFile('native-terminal-page.mjs', 'lib'), 'client');
   assert.equal(classifyChangedFile('native-control-page.mjs', 'lib'), 'client');
+  assert.equal(classifyChangedFile('terminal-manager.mjs', 'lib'), 'backend');
   assert.equal(classifyChangedFile('client-runtime.js', 'lib'), 'client');
   assert.equal(classifyChangedFile('ui-tokens.mjs', 'lib'), 'backend');
   assert.equal(classifyChangedFile('subdir/native-browser-toolbar.mjs', 'lib'), 'client');
@@ -377,5 +379,57 @@ test('validateBackendEntry passes on valid graph and rejects missing imports or 
     assert.ok(realRes.checkedFiles.length >= 6);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('createHotReloader defers backend restart while terminals are running and flushes once allowed', async () => {
+  const { watchImpl, watchers } = createFakeWatch();
+  const clientCalls = [];
+  const backendCalls = [];
+  const deferredCalls = [];
+  let canReload = false;
+
+  const reloader = createHotReloader({
+    libDir: '/fake/lib',
+    sidecarDir: '/fake/sidecar',
+    watchImpl,
+    debounceMs: 25,
+    startupGraceMs: 0,
+    canReloadBackend: () => canReload,
+    onClientChange: files => clientCalls.push(files),
+    onBackendChange: files => backendCalls.push(files),
+    onBackendDeferred: files => deferredCalls.push(files)
+  });
+
+  try {
+    assert.equal(reloader.hasPendingBackendReload(), false);
+
+    // Mixed frontend + backend edit while terminal is running:
+    // backend restart is deferred, frontend bundle still hot-reloads
+    watchers.get('/fake/lib').trigger('change', 'native-terminal-page.mjs');
+    watchers.get('/fake/lib').trigger('change', 'terminal-manager.mjs');
+
+    await wait(60);
+    assert.equal(backendCalls.length, 0);
+    assert.equal(deferredCalls.length, 1);
+    assert.deepEqual(deferredCalls[0], ['native-terminal-page.mjs', 'terminal-manager.mjs']);
+    assert.equal(clientCalls.length, 1);
+    assert.deepEqual(clientCalls[0], ['native-terminal-page.mjs']);
+    assert.equal(reloader.hasPendingBackendReload(), true);
+
+    // Flushing while still blocked does nothing
+    assert.equal(reloader.flushDeferredBackend(), false);
+    assert.equal(reloader.hasPendingBackendReload(), true);
+
+    // Once running terminals exit, flushDeferredBackend triggers onBackendChange with accumulated files
+    canReload = true;
+    assert.equal(reloader.flushDeferredBackend(), true);
+    assert.equal(reloader.hasPendingBackendReload(), false);
+
+    await wait(60);
+    assert.equal(backendCalls.length, 1);
+    assert.deepEqual(backendCalls[0], ['native-terminal-page.mjs', 'terminal-manager.mjs']);
+  } finally {
+    reloader.close();
   }
 });

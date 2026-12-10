@@ -8,6 +8,8 @@ import { createDevToolsBridge } from '../../lib/devtools-bridge.mjs';
 import { createHotReloader, isHotReloadEnabled, validateBackendEntry } from '../../lib/hot-reload.mjs';
 import { createSkillCopilotBridge } from '../../lib/skill-copilot-bridge.mjs';
 import { createSpeedStatsBridge } from '../../lib/speed-stats-bridge.mjs';
+import { createTerminalBridge } from '../../lib/terminal-bridge.mjs';
+import { createTerminalManager } from '../../lib/terminal-manager.mjs';
 import { createUpdater } from '../../lib/updater.mjs';
 import { startSidecarWebUi } from '../../lib/web-ui.mjs';
 
@@ -22,6 +24,26 @@ const skillCopilotBridge = createSkillCopilotBridge({
   speedStatsStore: speedStatsBridge.speedStatsStore
 });
 const updater = createUpdater();
+let cdpHost = null;
+let hotReloader = null;
+const terminalManager = createTerminalManager({
+  preloadShellEnv: true,
+  onEvent: (evt, targets) => {
+    void cdpHost?.broadcastExpression?.(
+      `globalThis.__agyKit?.onTerminalEvent?.(${JSON.stringify(evt)});`,
+      { targets, requireVerifiedHub: true }
+    );
+  },
+  onRunningCountChange: count => {
+    if (count === 0) {
+      hotReloader?.flushDeferredBackend?.();
+    }
+  }
+});
+const terminalBridge = createTerminalBridge({
+  terminalManager,
+  evaluateOnClient: (clientId, expression, opts) => cdpHost.evaluateOnClient(clientId, expression, opts)
+});
 
 const handleBridgeRequest = async (action, params = {}, meta = {}) => {
   if (action === 'kit.state') {
@@ -54,23 +76,28 @@ const handleBridgeRequest = async (action, params = {}, meta = {}) => {
   if (skillCopilotBridge.handlesAction(action)) {
     return skillCopilotBridge.handleBridgeAction(action, params, meta);
   }
+  if (terminalBridge.handlesAction(action)) {
+    return terminalBridge.handleBridgeAction(action, params, meta);
+  }
   if (typeof action === 'string' && action.startsWith('emulation.')) {
     return devtoolsBridge.handleBridgeAction(action, params);
   }
   return { ok: false, error: `Unknown action: ${action}` };
 };
 
-const cdpHost = startCdpHost({
+cdpHost = startCdpHost({
   version,
   settingsStore,
-  onBridgeRequest: handleBridgeRequest
+  onBridgeRequest: handleBridgeRequest,
+  onClientDisconnect: clientId => terminalManager.detachClient(clientId)
 });
 
 const getState = () => ({
   settings: settingsStore.get(),
   health: cdpHost.getHealth(),
   launch: debugLauncher.getLaunchInfo(),
-  update: updater.getStatus()
+  update: updater.getStatus(),
+  pendingBackendReload: Boolean(hotReloader?.hasPendingBackendReload?.())
 });
 
 const closeWebUi = await startSidecarWebUi({
@@ -102,7 +129,6 @@ const closeWebUi = await startSidecarWebUi({
   return async () => {};
 });
 
-let hotReloader = null;
 let shuttingDown = false;
 async function shutdown(exitCode = 0, { keepInjected = false } = {}) {
   if (shuttingDown) return;
@@ -113,6 +139,7 @@ async function shutdown(exitCode = 0, { keepInjected = false } = {}) {
     Promise.allSettled([
       cdpHost.stop({ keepInjected }),
       devtoolsBridge.dispose(),
+      terminalManager.dispose(),
       closeWebUi()
     ]),
     new Promise(resolve => {
@@ -131,6 +158,12 @@ if (isHotReloadEnabled(process.env)) {
   hotReloader = createHotReloader({
     libDir,
     sidecarDir,
+    canReloadBackend: () => terminalManager.getRunningCount() === 0,
+    onBackendDeferred: files => {
+      console.log(
+        `[agy-kit] deferring backend hot-reload (${files.join(', ')}) while ${terminalManager.getRunningCount()} terminal session(s) are running`
+      );
+    },
     onClientChange: async files => {
       console.log(`[agy-kit] hot-reloading client bundle: ${files.join(', ')}`);
       try {

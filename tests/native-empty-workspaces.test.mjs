@@ -625,3 +625,82 @@ test('createKeepEmptyWorkspaces adapts to v2.39 plugins section and collapsed se
 
   widget.dispose();
 });
+
+test('createKeepEmptyWorkspaces renders terminal quick button when onOpenTerminal is provided', () => {
+  const doc = createMockDoc();
+  const nav = doc.createElement('div');
+  nav.setAttribute('role', 'navigation');
+  const listEl = doc.createElement('div');
+  listEl.setAttribute('data-testid', 'conversation-list-sidebar');
+  nav.appendChild(listEl);
+  doc.body.appendChild(nav);
+
+  const storageMap = new Map([
+    ['projectsGroupBy', 'project'],
+    ['projectsFolderSortBy', 'last_user_prompt'],
+    ['projectsArchivedOnlyView', 'false'],
+    ['pinnedProjectIds', '[]']
+  ]);
+
+  const core = {
+    storageService: { get: k => storageMap.get(k) },
+    projectManagementService: {
+      projectsStateProvider: {
+        getState: () => [
+          { project: { id: 'p-empty-term', name: 'term-ws', archived: false, sidecar: false, coordinator: false, backendType: 0 } }
+        ]
+      }
+    }
+  };
+  const store = {
+    getState: () => ({
+      sidebarProjects: { projects: [{ id: 'p-empty-term', name: 'term-ws', folderUris: ['file:///tmp/term-ws'] }] },
+      trajectorySummaries: { indexes: { topLevel: {} }, summaries: {} }
+    })
+  };
+  listEl.__reactFiber$term = {
+    memoizedProps: { items: [], onToggleCollapseSection() {} },
+    return: { memoizedProps: { value: { core, store } } }
+  };
+
+  let termOn = true;
+  let hasTerms = false;
+  let renderCalls = 0;
+  const opened = [];
+  const widget = createKeepEmptyWorkspaces(doc, {
+    enabled: () => true,
+    terminalEnabled: () => termOn,
+    hasProjectTerminals: id => hasTerms && id === 'p-empty-term',
+    onRendered: () => { renderCalls += 1; },
+    onOpenTerminal: item => opened.push(item)
+  });
+  widget.sync();
+
+  const termBtn = listEl.querySelector('[data-testid="agy-ew-new-term-btn"]');
+  assert.ok(termBtn);
+  termBtn.click();
+  assert.equal(opened.length, 1);
+  assert.equal(opened[0].id, 'p-empty-term');
+  assert.equal(opened[0].folderUri, 'file:///tmp/term-ws');
+
+  // Auto-expands drawer without empty note when project has active terminals
+  hasTerms = true;
+  renderCalls = 0;
+  widget.sync();
+  assert.ok(renderCalls >= 1);
+  const drawer = listEl.querySelector('[data-testid="agy-ew-drawer"]');
+  assert.ok(drawer);
+  assert.equal(drawer.textContent, '');
+
+  // Manual click collapses and re-expands cleanly
+  listEl.querySelector('[data-project-card="true"]').click();
+  assert.equal(listEl.querySelector('[data-testid="agy-ew-drawer"]'), null);
+  listEl.querySelector('[data-project-card="true"]').click();
+  assert.ok(listEl.querySelector('[data-testid="agy-ew-drawer"]'));
+
+  termOn = false;
+  widget.sync();
+  assert.equal(listEl.querySelector('[data-testid="agy-ew-new-term-btn"]'), null);
+
+  widget.dispose();
+});
