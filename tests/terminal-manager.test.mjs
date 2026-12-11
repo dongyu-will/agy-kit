@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { startCdpHost } from '../lib/cdp-host.mjs';
 import { getPiSessionDir } from '../lib/pi-session-title.mjs';
 import {
@@ -1003,6 +1005,102 @@ test('startCdpHost pins Hub origin via plugin iframe token and rejects unauthent
     if (host) await host.stop();
     for (const s of sockets) s.destroy();
     if (server) await new Promise(resolve => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const PTY_HELPER_PATH = fileURLToPath(new URL('../scripts/pty-helper.py', import.meta.url));
+
+function hasPython3() {
+  const probe = spawnSync('python3', ['--version'], { encoding: 'utf8', timeout: 3000 });
+  return !probe.error && probe.status === 0;
+}
+
+test('pty-helper.py smoke test spawns a real shell command and exits cleanly', async t => {
+  if (!hasPython3()) {
+    t.skip('python3 unavailable');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'agy-pty-smoke-'));
+  try {
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(
+        'python3',
+        [PTY_HELPER_PATH, '--cwd', dir, '--cols', '80', '--rows', '24', '--', '/bin/sh', '-c', "printf 'pty-smoke-ok\\n'"],
+        { stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+      let stdout = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('pty-helper.py smoke test timed out'));
+      }, 5000);
+      timer.unref?.();
+      child.stdout.on('data', chunk => { stdout += chunk.toString('utf8'); });
+      child.stderr.on('data', chunk => { stderr += chunk.toString('utf8'); });
+      child.on('error', err => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, stdout, stderr });
+      });
+    });
+
+    assert.equal(result.signal, null);
+    assert.equal(result.code, 0, `unexpected stderr: ${result.stderr}`);
+    assert.match(result.stdout, /pty-smoke-ok/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('pty-helper.py escalates to SIGKILL on BrokenPipeError when child ignores SIGTERM', async t => {
+  if (!hasPython3()) {
+    t.skip('python3 unavailable');
+    return;
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'agy-pty-bpipe-'));
+  try {
+    const startedAt = Date.now();
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(
+        'python3',
+        [
+          PTY_HELPER_PATH,
+          '--cwd', dir,
+          '--cols', '80',
+          '--rows', '24',
+          '--',
+          '/bin/sh', '-c', "trap '' TERM HUP; while true; do printf 'pipe-spam\\n'; sleep 0.02; done"
+        ],
+        { stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+      let broken = false;
+      const timer = setTimeout(() => {
+        child.kill('SIGKILL');
+        reject(new Error('pty-helper.py hung after BrokenPipeError'));
+      }, 4000);
+      timer.unref?.();
+      child.stdout.on('data', () => {
+        if (broken) return;
+        broken = true;
+        child.stdout.destroy();
+      });
+      child.on('error', err => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, elapsedMs: Date.now() - startedAt });
+      });
+    });
+
+    assert.equal(result.signal, null);
+    assert.ok(result.elapsedMs < 3500, `expected prompt SIGKILL escalation, took ${result.elapsedMs}ms`);
+  } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });

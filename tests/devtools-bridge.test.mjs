@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   classifyTarget,
+  computeAgyViewportFitScale,
   createDevToolsBridge,
   DEVICE_PRESETS,
   normalizeUrlKey,
@@ -72,6 +73,16 @@ test('classifyTarget, normalizeUrlKey, and resolveBrowserTarget', () => {
   assert.equal(resolveBrowserTarget(targetList, 'http://localhost:5173/dashboard?tab=2')?.id, 'web-b');
   assert.equal(resolveBrowserTarget(targetList, 'http://localhost:5173/other')?.id, 'web-b');
   assert.equal(resolveBrowserTarget(targetList, '', 'web-b')?.id, 'web-b');
+});
+
+test('computeAgyViewportFitScale fits both width and height, handles narrow panes, and avoids float drift', () => {
+  assert.equal(computeAgyViewportFitScale(1440, 900, { width: 720, height: 800 }), 0.5);
+  assert.equal(computeAgyViewportFitScale(393, 852, { width: 720, height: 800 }), 0.93);
+  assert.equal(computeAgyViewportFitScale(393, 852, { width: 1120, height: 900 }), 1);
+  assert.equal(computeAgyViewportFitScale(1920, 1080, { width: 420, height: 700 }), 0.21);
+  assert.equal(computeAgyViewportFitScale(3840, 2160, { width: 200, height: 200 }), 0.1);
+  assert.equal(computeAgyViewportFitScale(1000, 1000, { width: 570, height: 900 }), 0.57);
+  assert.equal(computeAgyViewportFitScale(393, 852, null), 1);
 });
 
 test('createDevToolsBridge handles target discovery, device emulation, and cleanup', async () => {
@@ -148,8 +159,9 @@ test('createDevToolsBridge handles target discovery, device emulation, and clean
     assert.equal(emMobile.emulation.width, 393);
     assert.equal(emMobile.emulation.height, 852);
     assert.equal(emMobile.emulation.deviceScaleFactor, 3);
+    assert.equal(emMobile.emulation.appliedScale, 0.93);
     assert.equal(emMobile.emulation.mobile, true);
-    assert.equal(emMobile.emulation.touch, true);
+    assert.equal(emMobile.emulation.touch, false);
 
     assert.ok(mockCdp.sent.some(c => c.method === 'Page.enable'));
     assert.equal(mockCdp.sent.some(c => c.method === 'Network.enable'), false);
@@ -167,17 +179,54 @@ test('createDevToolsBridge handles target discovery, device emulation, and clean
 
     const metricsCalls = mockCdp.sent.filter(c => c.method === 'Emulation.setDeviceMetricsOverride');
     assert.equal(metricsCalls.length, 1);
+    assert.equal(metricsCalls[0].params.dontSetVisibleSize, true);
+    assert.equal(metricsCalls[0].params.positionX, 0);
+    assert.equal(metricsCalls[0].params.positionY, 0);
+    assert.equal(metricsCalls[0].params.scale, 0.93);
     assert.equal(metricsCalls[0].params.screenOrientation.type, 'portraitPrimary');
     assert.equal(metricsCalls[0].params.screenOrientation.angle, 0);
-    assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.setTouchEmulationEnabled' && c.params.enabled === true));
-    assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.setEmitTouchEventsForMouse' && c.params.enabled === true));
+    assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.resetPageScaleFactor'));
+    assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.setTouchEmulationEnabled' && c.params.enabled === false));
+    assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.setEmitTouchEventsForMouse' && c.params.enabled === false));
     assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.setUserAgentOverride' && c.params.userAgent.includes('iPhone')));
     assert.ok(mockCdp.sent.some(c => c.method === 'Emulation.setEmulatedMedia' && c.params.features?.[0]?.value === 'dark'));
+
+    // Explicit touch: true enables touch emulation, and subsequent default apply disables it
+    const emTouch = await bridge.handleBridgeAction('emulation.apply', {
+      url: 'http://localhost:5173/dashboard',
+      presetId: 'iphone-15-pro',
+      touch: true
+    });
+    assert.equal(emTouch.emulation.touch, true);
+    assert.equal(mockCdp.sent.filter(c => c.method === 'Emulation.setTouchEmulationEnabled').at(-1).params.enabled, true);
+    assert.equal(mockCdp.sent.filter(c => c.method === 'Emulation.setEmitTouchEventsForMouse').at(-1).params.enabled, true);
+
+    // Live containerWidth/containerHeight overrides stale nativeViewport and fits height/narrow widths
+    const emTablet = await bridge.handleBridgeAction('emulation.apply', {
+      url: 'http://localhost:5173/dashboard',
+      presetId: 'ipad-pro',
+      containerWidth: 1120,
+      containerHeight: 740
+    });
+    assert.equal(emTablet.emulation.appliedScale, 0.54);
+    assert.equal(emTablet.emulation.touch, false);
+    assert.equal(mockCdp.sent.filter(c => c.method === 'Emulation.setTouchEmulationEnabled').at(-1).params.enabled, false);
+    assert.equal(mockCdp.sent.filter(c => c.method === 'Emulation.setEmitTouchEventsForMouse').at(-1).params.enabled, false);
+
+    const emNarrowDesktop = await bridge.handleBridgeAction('emulation.apply', {
+      url: 'http://localhost:5173/dashboard',
+      presetId: 'desktop-1920',
+      containerWidth: 420,
+      containerHeight: 700
+    });
+    assert.equal(emNarrowDesktop.emulation.appliedScale, 0.21);
 
     // Auto-scale down for 1440px wide desktop inside 720px native viewport -> 0.5
     const emDesktop = await bridge.handleBridgeAction('emulation.apply', {
       url: 'http://localhost:5173/dashboard',
-      presetId: 'desktop-1440'
+      presetId: 'desktop-1440',
+      containerWidth: 720,
+      containerHeight: 800
     });
     assert.equal(emDesktop.emulation.appliedScale, 0.5);
     const desktopMetrics = mockCdp.sent.filter(c => c.method === 'Emulation.setDeviceMetricsOverride').at(-1);
@@ -198,12 +247,23 @@ test('createDevToolsBridge handles target discovery, device emulation, and clean
       orientation: 'landscape'
     });
     assert.equal(bridgeApply.ok, true);
+    assert.equal(bridgeApply.targetId, 'web-1');
     assert.equal(bridgeApply.emulation.width, 915);
     assert.equal(bridgeApply.emulation.height, 412);
     assert.equal(bridgeApply.emulation.orientation, 'landscape');
     assert.equal(bridgeApply.emulation.presetId, 'pixel-8');
     const landMetric = mockCdp.sent.filter(c => c.method === 'Emulation.setDeviceMetricsOverride').at(-1);
     assert.equal(landMetric.params.screenOrientation.angle, 90);
+
+    // strictTarget skips gracefully if targetId is missing instead of mutating another tab
+    const strictMissing = await bridge.handleBridgeAction('emulation.apply', {
+      url: 'http://localhost:5173/dashboard',
+      targetId: 'tab-closed',
+      strictTarget: true,
+      presetId: 'pixel-8'
+    });
+    assert.equal(strictMissing.ok, false);
+    assert.equal(strictMissing.skipped, true);
 
     const bridgeRotate = await bridge.handleBridgeAction('emulation.apply', {
       url: 'http://localhost:5173/dashboard',

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createBrowserToolbar } from '../lib/native-browser-toolbar.mjs';
+import { computeAgyViewportFitScale } from '../lib/ui-tokens.mjs';
 
 function createBtMockElement(tagName) {
   const attrs = new Map();
@@ -151,10 +152,23 @@ function createBtMockDoc(urlValue = 'https://www.google.com/') {
     querySelectorAll(sel) { return doc.documentElement.querySelectorAll(sel); }
   };
 
+  const winListeners = new Map();
   doc.defaultView = {
     innerWidth: 1280,
     innerHeight: 800,
-    addEventListener() {}
+    addEventListener(type, fn, opts) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+      if (opts?.signal) {
+        opts.signal.addEventListener('abort', () => winListeners.get(type)?.delete(fn), { once: true });
+      }
+    },
+    dispatchEvent(event) {
+      const set = winListeners.get(event.type);
+      if (set) {
+        for (const fn of [...set]) fn(event);
+      }
+    }
   };
 
   doc.documentElement = createBtMockElement('html');
@@ -176,7 +190,7 @@ function createBtMockDoc(urlValue = 'https://www.google.com/') {
   urlBar.appendChild(urlInput);
   doc.body.appendChild(urlBar);
 
-  return { doc, urlBar, urlInput };
+  return { doc, urlBar, urlInput, browserHole };
 }
 
 test('browser toolbar mounts on browser-url-bar, applies presets with occluder popover, rotates, resets, and disposes cleanly', async () => {
@@ -196,6 +210,9 @@ test('browser toolbar mounts on browser-url-bar, applies presets with occluder p
         let h = Number(params.height || 852);
         if (params.orientation === 'landscape' && w < h) [w, h] = [h, w];
         if (params.orientation === 'portrait' && w > h) [w, h] = [h, w];
+        const appliedScale = params.scale === 'auto'
+          ? computeAgyViewportFitScale(w, h, { width: params.containerWidth, height: params.containerHeight })
+          : Number(params.scale || 1);
         activeEmulation = {
           presetId: params.presetId || '',
           label: params.presetId === 'iphone-15-pro' ? 'iPhone 15 Pro' : `${w}×${h}`,
@@ -204,7 +221,7 @@ test('browser toolbar mounts on browser-url-bar, applies presets with occluder p
           orientation: w > h ? 'landscape' : 'portrait',
           deviceScaleFactor: params.deviceScaleFactor || 3,
           scale: params.scale || 'auto',
-          appliedScale: 1,
+          appliedScale,
           mobile: params.mobile,
           touch: params.touch,
           uaMode: params.uaMode,
@@ -278,23 +295,26 @@ test('browser toolbar mounts on browser-url-bar, applies presets with occluder p
   assert.equal(toolbar.mode, 'emulating');
   assert.equal(devTrigger.className, initialClass);
   assert.equal(devTrigger.children.length, 1);
-  assert.match(badgeEl.textContent, /393×852 · 竖屏/);
+  assert.equal(badgeEl.textContent, '393×852 · 竖屏 · 86%');
   assert.equal(orientToggleBtn.getAttribute('data-orientation'), 'portrait');
   const applyCall = bridgeCalls.find(c => c.action === 'emulation.apply');
   assert.equal(applyCall.params.url, 'https://www.google.com/');
   assert.equal(applyCall.params.presetId, 'iphone-15-pro');
+  assert.equal(applyCall.params.containerWidth, 1120);
+  assert.equal(applyCall.params.containerHeight, 740);
+  assert.equal(applyCall.params.touch, false);
 
-  // Single orientation toggle switches to landscape (852x393) and back to portrait (393x852)
+  // Single orientation toggle switches to landscape (852x393 -> 100% fit) and back to portrait (393x852 -> 86%)
   orientToggleBtn.click();
   await new Promise(r => setTimeout(r, 10));
-  assert.match(badgeEl.textContent, /852×393 · 横屏/);
+  assert.equal(badgeEl.textContent, '852×393 · 横屏');
   assert.equal(orientToggleBtn.getAttribute('data-orientation'), 'landscape');
   assert.equal(devTrigger.className, initialClass);
   assert.equal(devTrigger.children.length, 1);
 
   orientToggleBtn.click();
   await new Promise(r => setTimeout(r, 10));
-  assert.match(badgeEl.textContent, /393×852 · 竖屏/);
+  assert.equal(badgeEl.textContent, '393×852 · 竖屏 · 86%');
   assert.equal(orientToggleBtn.getAttribute('data-orientation'), 'portrait');
 
   // Switching category tab to tablet renders iPad Mini preset chip
@@ -401,4 +421,303 @@ test('browser toolbar sync does not rebuild preset chips or clobber inputs, and 
   assert.equal(chipAfter.classList.contains('active'), true);
 
   toolbar.dispose();
+});
+
+test('browser toolbar auto-refits scale on pane resize and skips redundant apply when scale is unchanged', async () => {
+  const { doc, urlBar, browserHole } = createBtMockDoc('http://localhost:4000/');
+  const applyCalls = [];
+  let activeEmulation = null;
+  const observerCallbacks = new Set();
+  const PrevResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      observerCallbacks.add(cb);
+    }
+    observe() {}
+    disconnect() {
+      observerCallbacks.delete(this.cb);
+    }
+  };
+
+  const toolbar = createBrowserToolbar(doc, {
+    enabled: () => true,
+    callBridge: async (action, params) => {
+      if (action === 'emulation.status') {
+        return { ok: true, attached: Boolean(activeEmulation), emulation: activeEmulation };
+      }
+      if (action === 'emulation.apply') {
+        applyCalls.push(params);
+        const w = Number(params.width || 1024);
+        const h = Number(params.height || 1366);
+        const appliedScale = computeAgyViewportFitScale(w, h, {
+          width: params.containerWidth,
+          height: params.containerHeight
+        });
+        activeEmulation = {
+          presetId: params.presetId || '',
+          label: 'iPad Pro',
+          width: w,
+          height: h,
+          orientation: 'portrait',
+          deviceScaleFactor: params.deviceScaleFactor || 2,
+          scale: params.scale || 'auto',
+          appliedScale,
+          mobile: params.mobile,
+          touch: params.touch,
+          uaMode: params.uaMode,
+          colorScheme: params.colorScheme
+        };
+        return { ok: true, emulation: activeEmulation };
+      }
+      return { ok: true };
+    }
+  });
+
+  try {
+    await new Promise(r => setTimeout(r, 10));
+    const trigger = urlBar.querySelector('[data-testid="agy-browser-device-trigger"]');
+    trigger.click();
+    const popover = doc.body.querySelector('[data-agy-browser-popover="true"]');
+    popover.querySelector('[data-preset-group="tablet"]').click();
+    popover.querySelector('[data-preset-id="ipad-pro"]').click();
+    await new Promise(r => setTimeout(r, 10));
+
+    const badgeEl = popover.querySelector('[data-testid="agy-browser-popover-badge"]');
+    assert.equal(applyCalls.length, 1);
+    assert.equal(badgeEl.textContent, '1024×1366 · 竖屏 · 54%');
+
+    // Minor resize that keeps fit scale at 0.54 must not issue a redundant bridge call
+    browserHole.getBoundingClientRect = () => ({ left: 0, top: 40, right: 1120, bottom: 781, width: 1120, height: 741 });
+    for (const cb of observerCallbacks) cb();
+    await new Promise(r => setTimeout(r, 160));
+    assert.equal(applyCalls.length, 1);
+
+    // Larger resize to 1120x546 drops fit scale to 0.39 and updates badge
+    browserHole.getBoundingClientRect = () => ({ left: 0, top: 40, right: 1120, bottom: 586, width: 1120, height: 546 });
+    for (const cb of observerCallbacks) cb();
+    await new Promise(r => setTimeout(r, 160));
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[1].containerWidth, 1120);
+    assert.equal(applyCalls[1].containerHeight, 546);
+    assert.equal(applyCalls[1].touch, false);
+    assert.equal(badgeEl.textContent, '1024×1366 · 竖屏 · 39%');
+  } finally {
+    toolbar.dispose();
+    globalThis.ResizeObserver = PrevResizeObserver;
+  }
+});
+
+test('browser toolbar refits after restoring emulation status and serializes refit with clearEmulation', async () => {
+  const { doc, urlBar, browserHole } = createBtMockDoc('http://localhost:4005/');
+  const callLog = [];
+  let pendingRefitResolve = null;
+  let activeEmulation = {
+    presetId: 'ipad-pro',
+    label: 'iPad Pro',
+    width: 1024,
+    height: 1366,
+    orientation: 'portrait',
+    deviceScaleFactor: 2,
+    scale: 'auto',
+    appliedScale: 0.54,
+    mobile: true,
+    touch: false,
+    uaMode: 'ios',
+    colorScheme: 'auto'
+  };
+  const observerCallbacks = new Set();
+  const PrevResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      observerCallbacks.add(cb);
+    }
+    observe() {}
+    disconnect() {
+      observerCallbacks.delete(this.cb);
+    }
+  };
+
+  // Remount over already-emulated page with smaller pane (546px height -> needs 0.39 instead of 0.54)
+  browserHole.getBoundingClientRect = () => ({ left: 0, top: 40, right: 1120, bottom: 586, width: 1120, height: 546 });
+
+  const toolbar = createBrowserToolbar(doc, {
+    enabled: () => true,
+    callBridge: async (action, params) => {
+      callLog.push({ action, params });
+      if (action === 'emulation.status') {
+        return { ok: true, attached: Boolean(activeEmulation), targetId: 'tab-4005', emulation: activeEmulation };
+      }
+      if (action === 'emulation.apply') {
+        const exec = () => {
+          const appliedScale = computeAgyViewportFitScale(params.width, params.height, {
+            width: params.containerWidth,
+            height: params.containerHeight
+          });
+          activeEmulation = { ...activeEmulation, appliedScale };
+          return { ok: true, targetId: 'tab-4005', emulation: activeEmulation };
+        };
+        if (callLog.filter(c => c.action === 'emulation.apply').length === 2) {
+          return new Promise(resolve => {
+            pendingRefitResolve = () => resolve(exec());
+          });
+        }
+        return exec();
+      }
+      if (action === 'emulation.clear') {
+        activeEmulation = null;
+        return { ok: true, emulation: null };
+      }
+      return { ok: true };
+    }
+  });
+
+  try {
+    // Status restoration triggers auto-refit with strict targetId binding
+    await new Promise(r => setTimeout(r, 170));
+    const firstRefit = callLog.find(c => c.action === 'emulation.apply');
+    assert.ok(firstRefit);
+    assert.equal(firstRefit.params.targetId, 'tab-4005');
+    assert.equal(firstRefit.params.strictTarget, true);
+    assert.equal(activeEmulation.appliedScale, 0.39);
+
+    // Start a second refit that stays in flight, then click Restore Default -> clearEmulation runs after and clears emulation cleanly
+    browserHole.getBoundingClientRect = () => ({ left: 0, top: 40, right: 1120, bottom: 440, width: 1120, height: 400 });
+    for (const cb of observerCallbacks) cb();
+    await new Promise(r => setTimeout(r, 150));
+
+    urlBar.querySelector('[data-testid="agy-browser-device-trigger"]').click();
+    const resetBtn = doc.body.querySelector('[data-testid="agy-browser-popover-reset"]');
+    resetBtn.click();
+    await new Promise(r => setTimeout(r, 20));
+    // Clear must wait behind in-flight refit rather than interleaving
+    assert.equal(callLog.filter(c => c.action === 'emulation.clear').length, 0);
+
+    pendingRefitResolve?.();
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(callLog.filter(c => c.action === 'emulation.clear').length, 1);
+    assert.equal(activeEmulation, null);
+    assert.equal(toolbar.mode, 'mounted');
+  } finally {
+    toolbar.dispose();
+    globalThis.ResizeObserver = PrevResizeObserver;
+  }
+});
+
+test('browser toolbar guards auto-refit against target switch, in-flight apply/clear, disable, and draft edits', async () => {
+  const { doc, urlBar, urlInput, browserHole } = createBtMockDoc('http://localhost:4001/');
+  const applyCalls = [];
+  let enabled = true;
+  let activeEmulation = null;
+  let pendingApplyResolve = null;
+  const observerCallbacks = new Set();
+  const PrevResizeObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      observerCallbacks.add(cb);
+    }
+    observe() {}
+    disconnect() {
+      observerCallbacks.delete(this.cb);
+    }
+  };
+
+  const toolbar = createBrowserToolbar(doc, {
+    enabled: () => enabled,
+    callBridge: async (action, params) => {
+      if (action === 'emulation.status') {
+        return { ok: true, attached: Boolean(activeEmulation), emulation: activeEmulation };
+      }
+      if (action === 'emulation.apply') {
+        applyCalls.push(params);
+        const makeResult = () => {
+          const w = Number(params.width || 393);
+          const h = Number(params.height || 852);
+          const appliedScale = computeAgyViewportFitScale(w, h, {
+            width: params.containerWidth,
+            height: params.containerHeight
+          });
+          activeEmulation = {
+            presetId: params.presetId || '',
+            label: 'iPhone 15 Pro',
+            width: w,
+            height: h,
+            orientation: 'portrait',
+            deviceScaleFactor: params.deviceScaleFactor || 3,
+            scale: params.scale || 'auto',
+            appliedScale,
+            mobile: params.mobile,
+            touch: params.touch,
+            uaMode: params.uaMode,
+            colorScheme: params.colorScheme
+          };
+          return { ok: true, emulation: activeEmulation };
+        };
+        if (applyCalls.length === 1) {
+          return new Promise(resolve => {
+            pendingApplyResolve = () => resolve(makeResult());
+          });
+        }
+        return makeResult();
+      }
+      if (action === 'emulation.clear') {
+        activeEmulation = null;
+        return { ok: true, emulation: null };
+      }
+      return { ok: true };
+    }
+  });
+
+  try {
+    await new Promise(r => setTimeout(r, 10));
+    const trigger = urlBar.querySelector('[data-testid="agy-browser-device-trigger"]');
+    trigger.click();
+    const popover = doc.body.querySelector('[data-agy-browser-popover="true"]');
+    popover.querySelector('[data-preset-group="mobile"]').click();
+    popover.querySelector('[data-preset-id="iphone-15-pro"]').click();
+    await new Promise(r => setTimeout(r, 10));
+    assert.equal(applyCalls.length, 1);
+
+    // Pane shrinks while first Apply is still in flight -> must recheck after Apply settles
+    browserHole.getBoundingClientRect = () => ({ left: 0, top: 40, right: 1120, bottom: 540, width: 1120, height: 500 });
+    for (const cb of observerCallbacks) cb();
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(applyCalls.length, 1);
+
+    pendingApplyResolve?.();
+    await new Promise(r => setTimeout(r, 180));
+    assert.equal(applyCalls.length, 2);
+    assert.equal(applyCalls[1].containerHeight, 500);
+
+    // Draft dimension edit must be preserved during scale-only refit
+    const wInput = popover.querySelector('[data-testid="agy-browser-input-w"]');
+    wInput.value = '500';
+    wInput.dispatchEvent({ type: 'input' });
+    browserHole.getBoundingClientRect = () => ({ left: 0, top: 40, right: 1120, bottom: 440, width: 1120, height: 400 });
+    for (const cb of observerCallbacks) cb();
+    await new Promise(r => setTimeout(r, 160));
+    assert.equal(applyCalls.length, 3);
+    assert.equal(wInput.value, '500');
+    assert.equal(popover.querySelector('[data-preset-id="iphone-15-pro"]').classList.contains('active'), false);
+
+    // Switching URL during debounce must cancel refit and not apply to new target
+    browserHole.getBoundingClientRect = () => ({ left: 0, top: 40, right: 1120, bottom: 340, width: 1120, height: 300 });
+    for (const cb of observerCallbacks) cb();
+    urlInput.value = 'http://localhost:4002/';
+    toolbar.sync();
+    await new Promise(r => setTimeout(r, 160));
+    assert.equal(applyCalls.length, 3);
+
+    // Disabling toolbar stops window resize refits
+    enabled = false;
+    toolbar.sync();
+    doc.defaultView.dispatchEvent({ type: 'resize' });
+    await new Promise(r => setTimeout(r, 160));
+    assert.equal(applyCalls.length, 3);
+  } finally {
+    toolbar.dispose();
+    globalThis.ResizeObserver = PrevResizeObserver;
+  }
 });

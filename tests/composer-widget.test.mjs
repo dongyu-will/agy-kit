@@ -285,7 +285,7 @@ test('startCdpHost discovers mock hub target, injects script, and round-trips bi
     });
 
     for (let i = 0; i < 40; i += 1) {
-      if (evalExpressions.some(e => e.includes('resolveBridge')) && host.getHealth().connectionState === 'connected') break;
+      if (evalExpressions.some(e => e.includes('resolveBridge') && e.includes('sg-1')) && host.getHealth().connectionState === 'connected') break;
       await new Promise(r => setTimeout(r, 25));
     }
 

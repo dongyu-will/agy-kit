@@ -253,7 +253,7 @@ def main():
                     stdout_buf.flush()
                 except BrokenPipeError:
                     master_open = False
-                    signal_process_group(pid, signal.SIGTERM)
+                    terminate_child_on_eof()
                     break
 
     try:

@@ -39,4 +39,23 @@ if (leftoverEsm) {
   process.exit(1);
 }
 
-console.log(`[check] ok (${filesToCheck.length} files syntax-checked, injected bundle ${bundleHash} compiled cleanly)`);
+const ptyHelperPath = join(ROOT_DIR, 'scripts', 'pty-helper.py');
+let pyCheckSummary = 'python3 unavailable (skipped syntax check)';
+const pyRes = spawnSync(
+  'python3',
+  ['-c', 'import sys; compile(open(sys.argv[1], "rb").read(), sys.argv[1], "exec")', ptyHelperPath],
+  { encoding: 'utf8' }
+);
+if (pyRes.error?.code === 'ENOENT') {
+  console.warn(`[check] warning: python3 not found; skipped syntax check for ${relative(ROOT_DIR, ptyHelperPath)}`);
+} else if (pyRes.error) {
+  console.error(`[check] failed to run python3 syntax check for ${relative(ROOT_DIR, ptyHelperPath)}:\n${pyRes.error.message}`);
+  process.exit(1);
+} else if (pyRes.status !== 0) {
+  console.error(`[check] syntax error in ${relative(ROOT_DIR, ptyHelperPath)}:\n${pyRes.stderr || pyRes.stdout}`);
+  process.exit(pyRes.status || 1);
+} else {
+  pyCheckSummary = 'pty-helper.py syntax ok';
+}
+
+console.log(`[check] ok (${filesToCheck.length} files syntax-checked, ${pyCheckSummary}, injected bundle ${bundleHash} compiled cleanly)`);

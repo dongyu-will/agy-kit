@@ -8,3 +8,5 @@ node_modules/
 .codegraph/
 .vscode/
 .idea/
+__pycache__/
+*.pyc

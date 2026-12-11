@@ -5,6 +5,7 @@ import {
   createTerminalPageWidget,
   extractWorkspacesFromSidebar,
   normalizeCssColorForXterm,
+  TERMINAL_LIST_BACKOFF_MS,
   TERMINAL_OPEN_HTML_ATTR,
   TERMINAL_PAGE_ATTR,
   TERMINAL_SIDEBAR_ATTR,
@@ -1283,6 +1284,176 @@ test('createTerminalPageWidget retries list after initial failure, dedups supers
     // Disabling widget makes hasSessionsForProject return false
     enabledFlag = false;
     assert.equal(widget.hasSessionsForProject('proj-1'), false);
+  } finally {
+    cleanup();
+  }
+});
+
+test('fetchTerminalList applies exponential backoff, caps retries, and resets on visibility/focus, user interaction, reconnect, and success', async () => {
+  const { doc, createWidget, cleanup } = setupTerminalTestEnv({ pathname: '/c/conv-backoff' });
+
+  const docHandlers = new Map();
+  const winHandlers = new Map();
+  const origDocAdd = doc.addEventListener.bind(doc);
+  const origDocRemove = doc.removeEventListener.bind(doc);
+  doc.visibilityState = 'visible';
+  doc.hidden = false;
+  doc.addEventListener = (type, fn, capture) => {
+    origDocAdd(type, fn, capture);
+    if (!docHandlers.has(type)) docHandlers.set(type, new Set());
+    docHandlers.get(type).add(fn);
+  };
+  doc.removeEventListener = (type, fn, capture) => {
+    origDocRemove(type, fn, capture);
+    docHandlers.get(type)?.delete(fn);
+  };
+  doc.defaultView.addEventListener = (type, fn) => {
+    if (!winHandlers.has(type)) winHandlers.set(type, new Set());
+    winHandlers.get(type).add(fn);
+  };
+  doc.defaultView.removeEventListener = (type, fn) => {
+    winHandlers.get(type)?.delete(fn);
+  };
+
+  const pendingTimers = [];
+  const recordedDelays = [];
+  let timerSeq = 0;
+  const scheduleTimer = (fn, ms) => {
+    const id = { id: ++timerSeq, fn, ms, cancelled: false, unref() {} };
+    pendingTimers.push(id);
+    recordedDelays.push(ms);
+    return id;
+  };
+  const cancelTimer = id => {
+    if (id) id.cancelled = true;
+  };
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  };
+  const fireNextTimer = async () => {
+    while (pendingTimers.length > 0) {
+      const next = pendingTimers.shift();
+      if (next.cancelled) continue;
+      next.fn();
+      await flushMicrotasks();
+      return true;
+    }
+    return false;
+  };
+
+  let shouldSucceed = false;
+  let listCalls = 0;
+  const widget = createWidget({
+    scheduleTimer,
+    cancelTimer,
+    callBridge: async action => {
+      if (action === 'terminal.list') {
+        listCalls += 1;
+        if (!shouldSucceed) {
+          return { ok: false, error: '未能验证 Antigravity Hub 身份' };
+        }
+        return {
+          ok: true,
+          available: true,
+          sessions: [{ id: 't1', projectId: 'proj-1', title: 'Pi', status: 'running' }],
+          config: { defaultPreset: 'pi', customCommand: '', fontSize: 13 }
+        };
+      }
+      if (action === 'terminal.create') {
+        return { ok: false, error: 'still offline' };
+      }
+      return { ok: true };
+    }
+  });
+
+  try {
+    await flushMicrotasks();
+    // Initial call failed -> scheduled first backoff delay (500ms)
+    assert.equal(listCalls, 1);
+    assert.deepEqual(recordedDelays, [500]);
+
+    // Redundant sync() while backoff timer is pending MUST NOT bypass backoff
+    widget.sync();
+    await flushMicrotasks();
+    assert.equal(listCalls, 1);
+
+    // Exhaust all 6 retries along exponential backoff: 500 -> 1000 -> 2000 -> 4000 -> 8000 -> 15000
+    for (let i = 0; i < TERMINAL_LIST_BACKOFF_MS.length; i += 1) {
+      assert.equal(await fireNextTimer(), true);
+    }
+    assert.equal(listCalls, 1 + TERMINAL_LIST_BACKOFF_MS.length);
+    assert.deepEqual(recordedDelays, [...TERMINAL_LIST_BACKOFF_MS]);
+
+    // Cap reached: no more timers scheduled, and sync() does not poll again
+    assert.equal(await fireNextTimer(), false);
+    widget.sync();
+    widget.sync();
+    await flushMicrotasks();
+    assert.equal(listCalls, 1 + TERMINAL_LIST_BACKOFF_MS.length);
+
+    // Hidden visibilitychange does NOT reset
+    doc.visibilityState = 'hidden';
+    doc.hidden = true;
+    for (const fn of docHandlers.get('visibilitychange') || []) fn();
+    await flushMicrotasks();
+    assert.equal(listCalls, 7);
+
+    // Visible visibilitychange resets backoff from 500ms and triggers a fresh attempt
+    doc.visibilityState = 'visible';
+    doc.hidden = false;
+    recordedDelays.length = 0;
+    for (const fn of docHandlers.get('visibilitychange') || []) fn();
+    await flushMicrotasks();
+    assert.equal(listCalls, 8);
+    assert.deepEqual(recordedDelays, [500]);
+
+    // Exhaust again, then verify window focus resets backoff
+    for (let i = 0; i < TERMINAL_LIST_BACKOFF_MS.length; i += 1) {
+      assert.equal(await fireNextTimer(), true);
+    }
+    assert.equal(await fireNextTimer(), false);
+    assert.equal(listCalls, 14);
+
+    recordedDelays.length = 0;
+    for (const fn of winHandlers.get('focus') || []) fn();
+    await flushMicrotasks();
+    assert.equal(listCalls, 15);
+    assert.deepEqual(recordedDelays, [500]);
+
+    // Exhaust again, then verify explicit user interaction resets cap so sync() can retry fresh
+    for (let i = 0; i < TERMINAL_LIST_BACKOFF_MS.length; i += 1) {
+      assert.equal(await fireNextTimer(), true);
+    }
+    assert.equal(await fireNextTimer(), false);
+    assert.equal(listCalls, 21);
+
+    recordedDelays.length = 0;
+    await widget.openOrCreate();
+    widget.sync();
+    await flushMicrotasks();
+    assert.equal(listCalls, 22);
+    assert.deepEqual(recordedDelays, [500]);
+
+    // Exhaust again, then bridge reconnect recovers once terminal.list succeeds
+    for (let i = 0; i < TERMINAL_LIST_BACKOFF_MS.length; i += 1) {
+      assert.equal(await fireNextTimer(), true);
+    }
+    assert.equal(await fireNextTimer(), false);
+    assert.equal(listCalls, 28);
+
+    shouldSucceed = true;
+    recordedDelays.length = 0;
+    widget.onBridgeReconnect();
+    await flushMicrotasks();
+    assert.equal(listCalls, 29);
+    assert.deepEqual(recordedDelays, []);
+    assert.equal(widget.hasSessionsForProject('proj-1'), true);
+    assert.equal(await fireNextTimer(), false);
+
+    // Dispose cleans up visibilitychange and focus listeners
+    widget.dispose({ preserveHotState: false });
+    assert.equal(docHandlers.get('visibilitychange')?.size || 0, 0);
+    assert.equal(winHandlers.get('focus')?.size || 0, 0);
   } finally {
     cleanup();
   }

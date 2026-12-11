@@ -6,6 +6,7 @@ import { startCdpHost } from '../../lib/cdp-host.mjs';
 import { createDebugLauncher } from '../../lib/debug-launcher.mjs';
 import { createDevToolsBridge } from '../../lib/devtools-bridge.mjs';
 import { createHotReloader, isHotReloadEnabled, validateBackendEntry } from '../../lib/hot-reload.mjs';
+import { createKitBridgeHandler } from '../../lib/kit-bridge.mjs';
 import { createSkillCopilotBridge } from '../../lib/skill-copilot-bridge.mjs';
 import { createSpeedStatsBridge } from '../../lib/speed-stats-bridge.mjs';
 import { createTerminalBridge } from '../../lib/terminal-bridge.mjs';
@@ -45,45 +46,17 @@ const terminalBridge = createTerminalBridge({
   evaluateOnClient: (clientId, expression, opts) => cdpHost.evaluateOnClient(clientId, expression, opts)
 });
 
-const handleBridgeRequest = async (action, params = {}, meta = {}) => {
-  if (action === 'kit.state') {
-    return { ok: true, ...getState() };
-  }
-  if (action === 'kit.settings.set') {
-    const next = settingsStore.set(params);
-    await cdpHost.pushSettings(next);
-    return { ok: true, ...getState() };
-  }
-  if (action === 'kit.reinject') {
-    await cdpHost.reinjectAll();
-    return { ok: true, ...getState() };
-  }
-  if (action === 'kit.relaunch') {
-    const result = await debugLauncher.relaunchWithDebugPort();
-    return { ok: Boolean(result?.ok), result, ...getState() };
-  }
-  if (action === 'kit.update.check') {
-    const update = await updater.check();
-    return { ok: true, ...getState(), update };
-  }
-  if (action === 'kit.update.apply') {
-    const update = await updater.apply();
-    return { ok: Boolean(update?.ok !== false), ...getState(), update };
-  }
-  if (speedStatsBridge.handlesAction(action)) {
-    return speedStatsBridge.handleBridgeAction(action, params);
-  }
-  if (skillCopilotBridge.handlesAction(action)) {
-    return skillCopilotBridge.handleBridgeAction(action, params, meta);
-  }
-  if (terminalBridge.handlesAction(action)) {
-    return terminalBridge.handleBridgeAction(action, params, meta);
-  }
-  if (typeof action === 'string' && action.startsWith('emulation.')) {
-    return devtoolsBridge.handleBridgeAction(action, params);
-  }
-  return { ok: false, error: `Unknown action: ${action}` };
-};
+const handleBridgeRequest = createKitBridgeHandler({
+  getState: () => getState(),
+  settingsStore,
+  getCdpHost: () => cdpHost,
+  debugLauncher,
+  updater,
+  speedStatsBridge,
+  skillCopilotBridge,
+  terminalBridge,
+  devtoolsBridge
+});
 
 cdpHost = startCdpHost({
   version,
